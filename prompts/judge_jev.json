@@ -1,0 +1,9 @@
+{
+  "questionId": "verdict",
+  "type": "choice",
+  "instructions": "In the word game Connections, a player found a group of four words and stated what connects them. Decide whether the player's proposed connection captures the same idea as the group's official category. Different wording, synonyms, or a bit more or less detail are fine. A connection that names a different link, is too vague to show the player understood the specific link, or offers several alternatives does not match.",
+  "criteria": {
+    "yes": "The proposed connection identifies the same link as the official category (e.g. official '___FLY', proposed 'Words that come before fly').",
+    "no": "The proposed connection names a different link, is too vague (e.g. official '___FLY', proposed 'Insects'; official 'Hidden body parts', proposed 'Wordplay'), or hedges between several options."
+  }
+}

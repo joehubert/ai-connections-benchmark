@@ -1,0 +1,329 @@
+import { describe, expect, it } from "vitest";
+import { createAdapter, createJudgeAdapter } from "@/adapters";
+import { MockAdapter } from "@/adapters/mock";
+import { redact } from "@/adapters/http";
+import { runGame } from "@/engine/game";
+import { JudgeParseError, ProviderError } from "@/engine/ports";
+import { GameLogSchema } from "@/engine/schemas";
+import type { ResolvedModelProfile } from "@/engine/types";
+import { readFileSync } from "node:fs";
+import { G, PUZZLE, reply, snapshot } from "./helpers";
+
+interface Captured {
+  url: string;
+  method: string;
+  headers: Headers;
+  body: Record<string, unknown>;
+}
+
+function fakeFetch(responder: (req: Captured, n: number) => Response | Promise<Response>) {
+  const calls: Captured[] = [];
+  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const req: Captured = {
+      url,
+      method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
+      body: init?.body ? JSON.parse(String(init.body)) : {},
+    };
+    calls.push(req);
+    if (init?.signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    return responder(req, calls.length);
+  }) as typeof fetch;
+  return { impl, calls };
+}
+
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+function profile(over: Partial<ResolvedModelProfile>): ResolvedModelProfile {
+  return { ...snapshot({ provider: "openai", model: "gpt-x" }), apiKey: "sk-test-key-123456789", ...over };
+}
+
+const REQ = { system: "SYS", messages: [{ role: "user" as const, content: "hi" }, { role: "assistant" as const, content: "yo" }, { role: "user" as const, content: "again" }] };
+
+describe("OpenAI adapter", () => {
+  it("sends a Chat Completions request and reads the text", async () => {
+    const f = fakeFetch(() =>
+      json({ choices: [{ message: { content: "hello", reasoning_content: "HIDDEN" } }], usage: { prompt_tokens: 10, completion_tokens: 3 } }),
+    );
+    const a = createAdapter(profile({ extraParams: { reasoning_effort: "low" } }), { fetchImpl: f.impl });
+    const r = await a.complete(REQ);
+    expect(r.text).toBe("hello");
+    expect(r.usage).toEqual({ inputTokens: 10, outputTokens: 3 });
+    expect((r.raw as { choices: unknown[] }).choices).toBeDefined();
+    const c = f.calls[0];
+    expect(c.url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(c.headers.get("authorization")).toBe("Bearer sk-test-key-123456789");
+    expect(c.body).toEqual({
+      model: "gpt-x",
+      messages: [{ role: "system", content: "SYS" }, ...REQ.messages],
+      max_completion_tokens: 2000,
+      reasoning_effort: "low",
+    });
+  });
+
+  it("sends temperature only when set", async () => {
+    const f = fakeFetch(() => json({ choices: [{ message: { content: "x" } }] }));
+    await createAdapter(profile({ temperature: 0 }), { fetchImpl: f.impl }).complete(REQ);
+    expect(f.calls[0].body.temperature).toBe(0);
+  });
+
+  it("openai_compatible uses baseUrl, max_tokens, and works without a key", async () => {
+    const f = fakeFetch(() => json({ choices: [{ message: { content: "local" } }] }));
+    const a = createAdapter(profile({ provider: "openai_compatible", baseUrl: "http://localhost:11434/v1/", apiKey: null }), { fetchImpl: f.impl });
+    expect((await a.complete(REQ)).text).toBe("local");
+    expect(f.calls[0].url).toBe("http://localhost:11434/v1/chat/completions");
+    expect(f.calls[0].headers.get("authorization")).toBeNull();
+    expect(f.calls[0].body.max_tokens).toBe(2000);
+  });
+});
+
+describe("Anthropic adapter", () => {
+  it("puts system top-level and returns text blocks only", async () => {
+    const f = fakeFetch(() =>
+      json({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [
+          { type: "thinking", thinking: "HIDDEN", signature: "s" },
+          { type: "text", text: "answer" },
+        ],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 12, output_tokens: 4 },
+      }),
+    );
+    const a = createAdapter(profile({ provider: "anthropic", model: "claude-opus-5-5", apiKey: "sk-ant-abcdefghijklmnop" }), { fetchImpl: f.impl });
+    const r = await a.complete(REQ);
+    expect(r.text).toBe("answer");
+    expect(r.usage).toEqual({ inputTokens: 12, outputTokens: 4 });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(c.headers.get("x-api-key") ?? c.headers.get("authorization")?.replace("Bearer ", "")).toBe("sk-ant-abcdefghijklmnop");
+    expect(c.body).toMatchObject({ model: "claude-opus-5-5", system: "SYS", messages: REQ.messages, max_tokens: 2000 });
+    expect(c.body.temperature).toBeUndefined();
+  });
+
+  it("maps errors to ProviderError kinds", async () => {
+    for (const [status, kind] of [[401, "auth"], [400, "bad_request"], [404, "bad_request"], [429, "rate_limit"], [529, "server"]] as const) {
+      const f = fakeFetch(() => json({ type: "error", error: { type: "x", message: "nope" } }, status, { "retry-after": "3", "x-should-retry": "false" }));
+      const a = createAdapter(profile({ provider: "anthropic", apiKey: "sk-ant-abcdefghijklmnop" }), { fetchImpl: f.impl });
+      const err = await a.complete(REQ).catch((e) => e);
+      expect(err, String(status)).toBeInstanceOf(ProviderError);
+      expect(err.kind).toBe(kind);
+      expect(err.status).toBe(status);
+      if (status === 429) expect(err.retryAfterMs).toBe(3000);
+    }
+  });
+});
+
+describe("Google adapter", () => {
+  it("uses systemInstruction and maps roles; excludes thought parts", async () => {
+    const f = fakeFetch(() =>
+      json({
+        candidates: [{ content: { parts: [{ text: "HIDDEN", thought: true }, { text: "gem" }] } }],
+        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 2, thoughtsTokenCount: 5 },
+      }),
+    );
+    const a = createAdapter(profile({ provider: "google", model: "gemini-3-pro", apiKey: "AIzaFAKEFAKEFAKEFAKE", temperature: 0.5 }), { fetchImpl: f.impl });
+    const r = await a.complete(REQ);
+    expect(r.text).toBe("gem");
+    expect(r.usage).toEqual({ inputTokens: 7, outputTokens: 7 });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:generateContent");
+    expect(c.headers.get("x-goog-api-key")).toBe("AIzaFAKEFAKEFAKEFAKE");
+    expect(c.body).toEqual({
+      systemInstruction: { parts: [{ text: "SYS" }] },
+      contents: [
+        { role: "user", parts: [{ text: "hi" }] },
+        { role: "model", parts: [{ text: "yo" }] },
+        { role: "user", parts: [{ text: "again" }] },
+      ],
+      generationConfig: { maxOutputTokens: 2000, temperature: 0.5 },
+    });
+  });
+
+  it("deep-merges extraParams into nested config", async () => {
+    const f = fakeFetch(() => json({ candidates: [] }));
+    const a = createAdapter(
+      profile({ provider: "google", extraParams: { generationConfig: { thinkingConfig: { thinkingBudget: 0 } } } }),
+      { fetchImpl: f.impl },
+    );
+    expect((await a.complete(REQ)).text).toBe("");
+    expect(f.calls[0].body.generationConfig).toEqual({ maxOutputTokens: 2000, thinkingConfig: { thinkingBudget: 0 } });
+  });
+});
+
+describe("HTTP error mapping (fetch adapters)", () => {
+  const cases: [number, string][] = [
+    [400, "bad_request"],
+    [401, "auth"],
+    [403, "auth"],
+    [404, "bad_request"],
+    [408, "timeout"],
+    [429, "rate_limit"],
+    [500, "server"],
+    [503, "server"],
+  ];
+  for (const [status, kind] of cases) {
+    it(`${status} -> ${kind}`, async () => {
+      const f = fakeFetch(() => json({ error: { message: "Incorrect API key provided: sk-test-key-123456789" } }, status, { "retry-after": "2" }));
+      const err = await createAdapter(profile({}), { fetchImpl: f.impl }).complete(REQ).catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect(err.kind).toBe(kind);
+      expect(err.status).toBe(status);
+      expect(err.retryAfterMs).toBe(2000);
+      expect(err.message).not.toContain("sk-test-key-123456789");
+    });
+  }
+
+  it("network failure -> network", async () => {
+    const f = fakeFetch(() => {
+      throw new TypeError("fetch failed");
+    });
+    const err = await createAdapter(profile({}), { fetchImpl: f.impl }).complete(REQ).catch((e) => e);
+    expect(err.kind).toBe("network");
+  });
+
+  it("timeout -> timeout", async () => {
+    const slow = (async (_u: unknown, init?: RequestInit) =>
+      new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))))) as typeof fetch;
+    const err = await createAdapter(profile({ timeoutMs: 20 }), { fetchImpl: slow }).complete(REQ).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err.kind).toBe("timeout");
+  });
+
+  it("caller abort is an AbortError, not a ProviderError", async () => {
+    const ctl = new AbortController();
+    ctl.abort();
+    const f = fakeFetch(() => json({}));
+    const err = await createAdapter(profile({}), { fetchImpl: f.impl }).complete({ ...REQ, signal: ctl.signal }).catch((e) => e);
+    expect(err.name).toBe("AbortError");
+  });
+
+  it("missing key -> auth error without a request", async () => {
+    const f = fakeFetch(() => json({}));
+    const err = await createAdapter(profile({ apiKey: null }), { fetchImpl: f.impl }).complete(REQ).catch((e) => e);
+    expect(err.kind).toBe("auth");
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("redacts keys", () => {
+    expect(redact("bad key sk-abcdefghijklmnopqrstu here", null)).toBe("bad key *** here");
+    expect(redact("my-secret-value", "my-secret-value")).toBe("***");
+  });
+});
+
+describe("12. typesafe cannot be a player", () => {
+  it("createAdapter rejects typesafe", () => {
+    expect(() => createAdapter(profile({ provider: "typesafe" }))).toThrow(/judge-only/);
+  });
+});
+
+const JEV_TEXT = readFileSync("prompts/judge_jev.json", "utf8");
+const JEV_Q = JSON.parse(JEV_TEXT);
+const jevProfile = (over: Partial<ResolvedModelProfile> = {}) =>
+  profile({ provider: "typesafe", model: "jev-latest", baseUrl: null, apiKey: "ts-key-abcdefghijklmnop", ...over });
+const JEV_OK = {
+  model: "jev-1.13.0",
+  answers: { verdict: { type: "choice", choice: "yes", confidence: 0.97, probabilities: { yes: 0.97, no: 0.03 } } },
+  usage: { input_tokens: 180, output_tokens: 5 },
+};
+
+describe("11. Jev (TypeSafe) judge adapter", () => {
+  it("posts to /v1/systemone with Bearer auth and the 8.5 body; maps the answer", async () => {
+    const f = fakeFetch(() => json(JEV_OK));
+    const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl });
+    expect(judge.promptFile).toBe("judge_jev.json");
+    const r = await judge.judge({ officialCategory: "___FLY", proposedConnection: "Words before fly" });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://api.typesafe.ai/v1/systemone");
+    expect(c.method).toBe("POST");
+    expect(c.headers.get("authorization")).toBe("Bearer ts-key-abcdefghijklmnop");
+    expect(c.headers.get("content-type")).toBe("application/json");
+    const expected = {
+      model: "jev-latest",
+      state: "Official category: ___FLY\nProposed connection: Words before fly",
+      questions: { verdict: { type: "choice", instructions: JEV_Q.instructions, criteria: JEV_Q.criteria } },
+    };
+    expect(c.body).toEqual(expected);
+    expect(r.requestSent).toEqual(expected);
+    expect(r).toMatchObject({
+      verdict: "yes",
+      rationale: null,
+      confidence: 0.97,
+      probabilities: { yes: 0.97, no: 0.03 },
+      modelVersion: "jev-1.13.0",
+      usage: { inputTokens: 180, outputTokens: 5 },
+    });
+    expect(r.rawResponse).toBe(JSON.stringify(JEV_OK));
+  });
+
+  it("merges extraParams and honours baseUrl", async () => {
+    const f = fakeFetch(() => json(JEV_OK));
+    await createJudgeAdapter(jevProfile({ baseUrl: "https://jev.example/", extraParams: { tag: "eval" } }), { fetchImpl: f.impl }).judge({
+      officialCategory: "a",
+      proposedConnection: "b",
+    });
+    expect(f.calls[0].url).toBe("https://jev.example/v1/systemone");
+    expect(f.calls[0].body.tag).toBe("eval");
+  });
+
+  it("an unexpected choice throws JudgeParseError", async () => {
+    const f = fakeFetch(() => json({ ...JEV_OK, answers: { verdict: { type: "choice", choice: "maybe" } } }));
+    const err = await createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }).judge({ officialCategory: "a", proposedConnection: "b" }).catch((e) => e);
+    expect(err).toBeInstanceOf(JudgeParseError);
+    expect(err.rawResponse).toContain("maybe");
+  });
+
+  it("a missing answers.verdict throws JudgeParseError", async () => {
+    const f = fakeFetch(() => json({ model: "jev-1", answers: {} }));
+    const err = await createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }).judge({ officialCategory: "a", proposedConnection: "b" }).catch((e) => e);
+    expect(err).toBeInstanceOf(JudgeParseError);
+  });
+
+  it("HTTP errors map to ProviderError", async () => {
+    const f = fakeFetch(() => json({ error: "unauthorized" }, 401));
+    const err = await createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }).judge({ officialCategory: "a", proposedConnection: "b" }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err.kind).toBe("auth");
+  });
+
+  it("9. in a game, Jev receives only the official category and the player's connection", async () => {
+    const f = fakeFetch(() => json(JEV_OK));
+    const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl });
+    const player = new MockAdapter({
+      mode: "scripted",
+      responses: [
+        reply(G.fly, { connection: "Words before fly", reasoning: "SECRET-REASONING", links: { FIRE: "SECRET-LINK", BUTTER: "b", DRAGON: "d", HORSE: "h" } }),
+        reply(G.fish, { connection: "Fish" }),
+        reply(G.keys, { connection: "Keys" }),
+        reply(G.ball, { connection: "Balls" }),
+      ],
+    });
+    const log = await runGame(
+      { puzzle: PUZZLE, playerProfile: snapshot(), judgeProfile: snapshot({ provider: "typesafe", model: "jev-latest" }), maxMistakes: 10, maxInvalidRetries: 2, conversationMode: "history", seed: 1 },
+      { player, judge, playerGuide: "GUIDE", retryDelaysMs: [0, 0, 0] },
+    );
+    expect(log.status).toBe("won");
+    expect(f.calls).toHaveLength(4);
+    expect(f.calls[0].body.state).toBe("Official category: ___FLY\nProposed connection: Words before fly");
+    expect(Object.keys(f.calls[0].body).sort()).toEqual(["model", "questions", "state"]);
+    const all = JSON.stringify(f.calls.map((c) => c.body));
+    for (const leak of ["SECRET", "FIRE", "BUTTER", "remaining_tiles"]) expect(all).not.toContain(leak);
+    expect(log.prompts.judgePromptFile).toBe("judge_jev.json");
+    expect(log.turns[0].guess?.judge).toMatchObject({ status: "ok", modelVersion: "jev-1.13.0", confidence: 0.97, rationale: null, attempts: 1 });
+    expect(log.summary.judgeTokens).toEqual({ input: 720, output: 20 });
+    expect(GameLogSchema.safeParse(log).success).toBe(true);
+  });
+
+  it("connection test sends a one-question request", async () => {
+    const f = fakeFetch(() => json({ model: "jev-1", answers: { greeting: { type: "choice", choice: "yes" } } }));
+    const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }) as import("@/adapters/typesafe").TypeSafeJudge;
+    await judge.testConnection();
+    expect(f.calls[0].body.state).toBe("Hello there");
+    expect(Object.keys(f.calls[0].body.questions as object)).toEqual(["greeting"]);
+  });
+});

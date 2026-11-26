@@ -1,0 +1,13 @@
+[
+  {
+    "id": "example-002",
+    "name": "Second example",
+    "source": "Hand-written test puzzle",
+    "groups": [
+      { "category": "Planets", "level": 0, "words": ["MARS", "VENUS", "SATURN", "MERCURY"] },
+      { "category": "Card games", "level": 1, "words": ["SNAP", "RUMMY", "BRIDGE", "POKER"] },
+      { "category": "Things that are pitched", "level": 2, "words": ["TENT", "IDEA", "VOICE", "BALL"] },
+      { "category": "Hidden body parts", "level": 3, "words": ["SHINY", "CARMEN", "ORCHESTRA", "COLLEGE"] }
+    ]
+  }
+]

@@ -1,0 +1,357 @@
+import { randomUUID } from "node:crypto";
+import { evaluateGuess } from "./evaluate";
+import { assembleLog } from "./log";
+import { parsePlayerReply, setKey } from "./parse";
+import { isAbortError, JudgeParseError, ProviderError } from "./ports";
+import type { ChatAdapter, ChatResponse, JudgeAdapter, JudgeResult } from "./ports";
+import { buildPlayerState, sha256, stateMessage } from "./prompts";
+import { normalizeWord } from "./puzzle";
+import { randomSeed, seededShuffle } from "./shuffle";
+import { levelToColor } from "./types";
+import type {
+  AttemptOutcome,
+  ChatMessage,
+  GameConfig,
+  GameErrorInfo,
+  GameEvent,
+  GameLog,
+  Guess,
+  JudgeRecord,
+  PuzzleGroup,
+  ScoredResult,
+} from "./types";
+
+export interface RunGameDeps {
+  player: ChatAdapter;
+  judge: JudgeAdapter;
+  playerGuide: string;
+  onEvent?: (event: GameEvent) => void | Promise<void>;
+  signal?: AbortSignal;
+  now?: () => Date;
+  /** Backoff delays between provider retries (section 6.8). Default [2000, 4000, 8000]. */
+  retryDelaysMs?: number[];
+}
+
+export const DEFAULT_RETRY_DELAYS_MS = [2000, 4000, 8000];
+const MAX_JUDGE_PARSE_RETRIES = 2;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+class CancelledError extends Error {
+  constructor() {
+    super("Game cancelled");
+    this.name = "AbortError";
+  }
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return signal?.aborted ? Promise.reject(new CancelledError()) : Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new CancelledError());
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Call fn, retrying retryable ProviderErrors with backoff (section 6.8). */
+async function withProviderRetries<T>(fn: () => Promise<T>, delays: number[], signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw new CancelledError();
+    try {
+      return await fn();
+    } catch (e) {
+      if (isAbortError(e, signal)) throw new CancelledError();
+      if (!(e instanceof ProviderError) || !e.retryable || attempt >= delays.length) throw e;
+      const wait = e.retryAfterMs != null ? Math.min(e.retryAfterMs, MAX_RETRY_AFTER_MS) : delays[attempt];
+      await abortableSleep(wait, signal);
+    }
+  }
+}
+
+function toErrorInfo(e: unknown): GameErrorInfo {
+  if (e instanceof ProviderError) return { kind: e.kind, message: e.message, providerStatus: e.status };
+  if (e instanceof Error) return { kind: "internal", message: e.message, providerStatus: null };
+  return { kind: "internal", message: String(e), providerStatus: null };
+}
+
+export function validateGameConfig(config: GameConfig): void {
+  if (!Number.isInteger(config.maxMistakes) || config.maxMistakes < 1) throw new Error("maxMistakes must be an integer >= 1");
+  if (!Number.isInteger(config.maxInvalidRetries) || config.maxInvalidRetries < 0) {
+    throw new Error("maxInvalidRetries must be an integer >= 0");
+  }
+  if (config.conversationMode !== "history" && config.conversationMode !== "stateless") {
+    throw new Error('conversationMode must be "history" or "stateless"');
+  }
+  if (config.playerProfile.provider === "typesafe") throw new Error("A typesafe (Jev) profile can only be used as the judge");
+  if (config.puzzle.groups.length !== 4 || config.puzzle.groups.some((g) => g.words.length !== 4)) {
+    throw new Error("Puzzle must have 4 groups of 4 words");
+  }
+  if (config.seed != null && (!Number.isInteger(config.seed) || config.seed < 0 || config.seed > 0xffffffff)) {
+    throw new Error("seed must be a 32-bit unsigned integer");
+  }
+}
+
+/** Judge one correct guess with parse retries (6.7) and provider retries (6.8). Never throws except on cancel. */
+async function runJudge(
+  judge: JudgeAdapter,
+  officialCategory: string,
+  proposedConnection: string,
+  delays: number[],
+  signal?: AbortSignal,
+): Promise<JudgeRecord> {
+  let calls = 0;
+  let lastParse: JudgeParseError | null = null;
+  for (let i = 0; i <= MAX_JUDGE_PARSE_RETRIES; i++) {
+    try {
+      const r: JudgeResult = await withProviderRetries(
+        () => {
+          calls++;
+          return judge.judge({ officialCategory, proposedConnection, signal });
+        },
+        delays,
+        signal,
+      );
+      return {
+        status: "ok",
+        requestSent: r.requestSent,
+        modelVersion: r.modelVersion ?? null,
+        verdict: r.verdict,
+        rationale: r.rationale,
+        confidence: r.confidence,
+        probabilities: r.probabilities,
+        rawResponse: r.rawResponse,
+        attempts: calls,
+        latencyMs: r.latencyMs,
+        usage: r.usage ?? null,
+        error: null,
+      };
+    } catch (e) {
+      if (e instanceof CancelledError || isAbortError(e, signal)) throw new CancelledError();
+      if (e instanceof JudgeParseError) {
+        lastParse = e;
+        continue;
+      }
+      const info = toErrorInfo(e);
+      return {
+        status: "error",
+        requestSent: lastParse?.requestSent ?? null,
+        modelVersion: null,
+        verdict: null,
+        rationale: null,
+        confidence: null,
+        probabilities: null,
+        rawResponse: lastParse?.rawResponse ?? null,
+        attempts: calls,
+        latencyMs: null,
+        usage: null,
+        error: info,
+      };
+    }
+  }
+  return {
+    status: "error",
+    requestSent: lastParse?.requestSent ?? null,
+    modelVersion: null,
+    verdict: null,
+    rationale: null,
+    confidence: null,
+    probabilities: null,
+    rawResponse: lastParse?.rawResponse ?? null,
+    attempts: calls,
+    latencyMs: lastParse?.latencyMs ?? null,
+    usage: lastParse?.usage ?? null,
+    error: { kind: "parse_error", message: lastParse?.message ?? "Judge reply could not be parsed", providerStatus: null },
+  };
+}
+
+/** Run one game to completion (section 6). Always resolves with a log unless the config is invalid. */
+export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<GameLog> {
+  validateGameConfig(config);
+  const now = deps.now ?? (() => new Date());
+  const delays = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const signal = deps.signal;
+  const events: GameEvent[] = [];
+  const emit = async (e: GameEvent) => {
+    events.push(e);
+    await deps.onEvent?.(e);
+  };
+
+  const puzzle = config.puzzle;
+  const seed = config.seed ?? randomSeed();
+  const initialBoard = seededShuffle(
+    puzzle.groups.flatMap((g) => g.words),
+    seed,
+  );
+
+  await emit({
+    type: "game_started",
+    payload: {
+      gameId: config.gameId ?? randomUUID(),
+      startedAt: now().toISOString(),
+      config: {
+        maxMistakes: config.maxMistakes,
+        maxInvalidRetries: config.maxInvalidRetries,
+        conversationMode: config.conversationMode,
+        seed,
+      },
+      prompts: {
+        playerGuideSha256: sha256(deps.playerGuide),
+        judgePromptFile: deps.judge.promptFile,
+        judgePromptSha256: deps.judge.promptSha256,
+      },
+      playerModel: config.playerProfile,
+      judgeModel: config.judgeProfile,
+      puzzle,
+      initialBoard,
+    },
+  });
+
+  let remaining = initialBoard.slice();
+  const solved: PuzzleGroup[] = [];
+  const previous: { words: string[]; result: ScoredResult }[] = [];
+  const previousKeys = new Set<string>();
+  const conversation: ChatMessage[] = [];
+  let mistakes = 0;
+  let lastResult: AttemptOutcome | null = null;
+  let lastError: string | null = null;
+  let turnNo = 0;
+
+  try {
+    while (solved.length < puzzle.groups.length && mistakes < config.maxMistakes) {
+      turnNo++;
+      let retries = config.maxInvalidRetries;
+      for (let attemptNo = 1; ; attemptNo++) {
+        if (signal?.aborted) throw new CancelledError();
+        const state = buildPlayerState({
+          remainingTiles: remaining,
+          solvedGroups: solved,
+          maxMistakes: config.maxMistakes,
+          mistakesMade: mistakes,
+          previousGuesses: previous,
+          lastResult,
+          lastError,
+          retriesRemaining: retries,
+        });
+        const userMsg: ChatMessage = { role: "user", content: stateMessage(state) };
+        let messages: ChatMessage[];
+        if (config.conversationMode === "history") {
+          conversation.push(userMsg);
+          messages = conversation.map((m) => ({ ...m }));
+        } else {
+          messages = [userMsg];
+        }
+        await emit({
+          type: "attempt_started",
+          payload: { turn: turnNo, attempt: attemptNo, startedAt: now().toISOString(), stateSent: state, messagesInRequest: messages.length },
+        });
+
+        let resp: ChatResponse;
+        try {
+          resp = await withProviderRetries(
+            () => deps.player.complete({ system: deps.playerGuide, messages, signal }),
+            delays,
+            signal,
+          );
+        } catch (e) {
+          if (!(e instanceof CancelledError)) {
+            await emit({ type: "attempt_failed", payload: { turn: turnNo, attempt: attemptNo, error: toErrorInfo(e) } });
+          }
+          throw e;
+        }
+        if (config.conversationMode === "history") conversation.push({ role: "assistant", content: resp.text });
+
+        const parsed = parsePlayerReply(resp.text, {
+          remainingTiles: remaining,
+          solvedWords: solved.flatMap((g) => g.words),
+          previousGuessKeys: previousKeys,
+        });
+        const base = {
+          turn: turnNo,
+          attempt: attemptNo,
+          rawResponse: resp.text,
+          parsed: parsed.parsed,
+          warnings: parsed.warnings,
+          latencyMs: resp.latencyMs,
+          usage: resp.usage ?? null,
+          raw: resp.raw,
+        };
+
+        if (parsed.kind !== "valid") {
+          await emit({ type: "attempt_completed", payload: { ...base, outcome: parsed.kind, error: parsed.error } });
+          lastResult = parsed.kind;
+          if (retries === 0) {
+            mistakes++;
+            lastError = `${parsed.error} This counted as a mistake.`;
+            await emit({
+              type: "penalty",
+              payload: { turn: turnNo, penalty: { reason: "retries_exhausted", lastOutcome: parsed.kind }, mistakesMade: mistakes },
+            });
+            break;
+          }
+          retries--;
+          lastError = parsed.error;
+          continue;
+        }
+
+        const g = parsed.guess;
+        const unsolved = puzzle.groups.filter((pg) => !solved.includes(pg));
+        const ev = evaluateGuess(g.words, unsolved);
+        await emit({ type: "attempt_completed", payload: { ...base, outcome: ev.result, error: null } });
+
+        if (ev.group) {
+          solved.push(ev.group);
+          const solvedNorms = new Set(ev.group.words.map(normalizeWord));
+          remaining = remaining.filter((t) => !solvedNorms.has(normalizeWord(t)));
+        } else {
+          mistakes++;
+        }
+        previous.push({ words: g.words, result: ev.result });
+        previousKeys.add(setKey(g.words));
+
+        const guess: Omit<Guess, "connectionCorrect" | "judge"> = {
+          ...g,
+          result: ev.result,
+          matchedGroup: ev.group
+            ? { category: ev.group.category, level: ev.group.level, color: levelToColor(ev.group.level) }
+            : null,
+          setCorrect: ev.result === "correct",
+        };
+        await emit({ type: "guess_scored", payload: { turn: turnNo, guess, mistakesMade: mistakes } });
+
+        if (ev.group) {
+          const judged = await runJudge(deps.judge, ev.group.category, g.connection, delays, signal);
+          await emit({
+            type: "judge_completed",
+            payload: {
+              turn: turnNo,
+              connectionCorrect: judged.status === "ok" ? judged.verdict === "yes" : null,
+              judge: judged,
+            },
+          });
+        }
+
+        lastResult = ev.result;
+        lastError = null;
+        break;
+      }
+    }
+    await emit({
+      type: "game_finished",
+      payload: { status: solved.length === puzzle.groups.length ? "won" : "lost", endedAt: now().toISOString() },
+    });
+  } catch (e) {
+    if (e instanceof CancelledError || isAbortError(e, signal)) {
+      await emit({ type: "game_cancelled", payload: { endedAt: now().toISOString() } });
+    } else {
+      await emit({ type: "game_error", payload: { endedAt: now().toISOString(), error: toErrorInfo(e) } });
+    }
+  }
+
+  return assembleLog(events);
+}
