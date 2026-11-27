@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { api, ErrorBox, fmtDate } from "@/components/ui";
+import { blankPuzzle, editorBody, PuzzleEditor, type EditorState } from "@/components/PuzzleEditor";
 
 interface PuzzleRow {
   id: string;
@@ -19,26 +20,10 @@ interface Result {
   warnings: string[];
 }
 
-const TEMPLATE = JSON.stringify(
-  {
-    id: "my-puzzle-001",
-    name: "My puzzle",
-    source: "NYT 2026-11-26",
-    groups: [
-      { category: "Category 1", level: 0, words: ["A", "B", "C", "D"] },
-      { category: "Category 2", level: 1, words: ["E", "F", "G", "H"] },
-      { category: "Category 3", level: 2, words: ["I", "J", "K", "L"] },
-      { category: "Category 4", level: 3, words: ["M", "N", "O", "P"] },
-    ],
-  },
-  null,
-  2,
-);
-
 export default function PuzzlesPage() {
   const [puzzles, setPuzzles] = useState<PuzzleRow[]>([]);
   const [adding, setAdding] = useState(false);
-  const [text, setText] = useState(TEMPLATE);
+  const [edit, setEdit] = useState<EditorState>({ draft: blankPuzzle(), jsonText: null });
   const [results, setResults] = useState<Result[] | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -48,26 +33,23 @@ export default function PuzzlesPage() {
   }, []);
   useEffect(load, [load]);
 
-  function parsed(): unknown | undefined {
-    try {
-      return JSON.parse(text);
-    } catch (e) {
-      setResults(null);
-      setError(`Not valid JSON: ${(e as Error).message}`);
-      return undefined;
-    }
-  }
-
   async function submit(save: boolean) {
     setError(null);
     setMessage(null);
-    const body = parsed();
-    if (body === undefined) return;
+    let body: unknown;
+    try {
+      body = editorBody(edit);
+    } catch (e) {
+      setResults(null);
+      setError((e as Error).message);
+      return;
+    }
     try {
       const r = await api<{ results: Result[]; created?: number }>(save ? "/api/puzzles" : "/api/puzzles/validate", { method: "POST", json: body });
       setResults(r.results);
       if (save) {
         setMessage(`Saved ${r.created} of ${r.results.length} puzzle(s).`);
+        if (r.created === r.results.length) setEdit({ draft: blankPuzzle(), jsonText: null });
         load();
       }
     } catch (e) {
@@ -75,12 +57,6 @@ export default function PuzzlesPage() {
       if (data?.results) setResults(data.results);
       else setError((e as Error).message);
     }
-  }
-
-  async function onFile(f: File | undefined) {
-    if (!f) return;
-    setText(await f.text());
-    setResults(null);
   }
 
   return (
@@ -94,11 +70,7 @@ export default function PuzzlesPage() {
 
       {adding && (
         <div className="card space-y-3">
-          <p className="text-sm text-gray-600">
-            Paste one puzzle or an array of puzzles as JSON, or load a <code>.json</code> file. Levels 0–3 map to yellow, green, blue, purple.
-          </p>
-          <input type="file" accept=".json,application/json" onChange={(e) => onFile(e.target.files?.[0])} className="text-sm" />
-          <textarea className="input font-mono" rows={16} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+          <PuzzleEditor state={edit} onChange={(e) => { setEdit(e); setResults(null); }} onError={setError} multi />
           <div className="flex gap-2">
             <button className="btn" onClick={() => submit(false)}>Validate</button>
             <button className="btn btn-primary" onClick={() => submit(true)}>Save</button>

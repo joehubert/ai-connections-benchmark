@@ -283,6 +283,19 @@ export async function cancelGame(id: string): Promise<{ gameId: string; status: 
   return { gameId: id, status: log.status };
 }
 
+/** Delete a finished game and its events. A running game must be cancelled first. */
+export function deleteGame(id: string): void {
+  const row = getRow(id);
+  if (running.has(id) || row.status === "running") {
+    throw new ApiError(409, "conflict", `Game "${id}" is still running; cancel it before deleting`);
+  }
+  const db = getDb();
+  db.transaction((tx) => {
+    tx.delete(schema.gameEvents).where(eq(schema.gameEvents.gameId, id)).run();
+    tx.delete(schema.games).where(eq(schema.games.id, id)).run();
+  });
+}
+
 export function isRunning(id: string): boolean {
   return running.has(id);
 }

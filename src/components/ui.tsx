@@ -91,6 +91,17 @@ export function GamesTable({ limit, showFilters }: { limit: number; showFilters?
     api<{ games: GameListItem[]; total: number }>(`/api/games?${q}`).then(setData, (e) => setError(e.message));
   }, [limit, offset, status]);
 
+  async function remove(g: GameListItem) {
+    if (!confirm(`Delete this game (${g.puzzleName}, ${g.playerName})? This also deletes its log and cannot be undone.`)) return;
+    try {
+      await api(`/api/games/${g.id}`, { method: "DELETE" });
+      setError(null);
+      load();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   useEffect(() => {
     load();
     const t = setInterval(load, 3000); // keep running games' status fresh
@@ -130,6 +141,7 @@ export function GamesTable({ limit, showFilters }: { limit: number; showFilters?
             <th>Mistakes</th>
             <th>Connections correct</th>
             <th>Started</th>
+            <th></th>
           </tr>
         </thead>
         <tbody>
@@ -151,11 +163,18 @@ export function GamesTable({ limit, showFilters }: { limit: number; showFilters?
               <td>{g.summary?.mistakesMade ?? "—"}</td>
               <td>{g.summary ? `${g.summary.connectionsCorrect} / ${g.summary.groupsSolved}` : "—"}</td>
               <td className="whitespace-nowrap text-gray-600">{fmtDate(g.startedAt ?? g.createdAt)}</td>
+              <td>
+                {g.status !== "running" && (
+                  <button className="text-sm text-red-700 hover:underline" onClick={() => remove(g)}>
+                    Delete
+                  </button>
+                )}
+              </td>
             </tr>
           ))}
           {data && data.games.length === 0 && (
             <tr>
-              <td colSpan={8} className="py-6 text-center text-gray-500">
+              <td colSpan={9} className="py-6 text-center text-gray-500">
                 No games yet.
               </td>
             </tr>

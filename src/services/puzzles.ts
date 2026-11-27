@@ -92,6 +92,35 @@ export function getPuzzle(id: string): Puzzle {
   return PuzzleSchema.parse(JSON.parse(r.data));
 }
 
+/**
+ * Replace an existing puzzle's content. The body may carry a new id: the puzzle is then
+ * re-keyed and games that reference it are repointed (their snapshots keep the old id, so
+ * history is unaffected). Omitting the id keeps the current one.
+ */
+export function updatePuzzle(id: string, body: unknown): { puzzle: Puzzle; warnings: string[] } {
+  getPuzzle(id);
+  const input = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : body;
+  const given = input && typeof input === "object" && "id" in input && input.id != null ? String(input.id).trim() : "";
+  const newId = given || id;
+  const r = validatePuzzle(input && typeof input === "object" ? { ...input, id: newId } : input);
+  if (!r.ok) throw new ApiError(400, "invalid_puzzle", r.errors.join("; "), { errors: r.errors, warnings: r.warnings });
+  if (newId !== id && exists(newId)) throw new ApiError(409, "conflict", `A puzzle with id "${newId}" already exists`);
+  const db = getDb();
+  db.transaction((tx) => {
+    if (newId === id) {
+      tx.update(schema.puzzles).set({ name: r.puzzle.name, source: r.puzzle.source, data: JSON.stringify(r.puzzle) }).where(eq(schema.puzzles.id, id)).run();
+      return;
+    }
+    const old = tx.select().from(schema.puzzles).where(eq(schema.puzzles.id, id)).get()!;
+    tx.insert(schema.puzzles)
+      .values({ id: newId, name: r.puzzle.name, source: r.puzzle.source, data: JSON.stringify(r.puzzle), createdAt: old.createdAt })
+      .run();
+    tx.update(schema.games).set({ puzzleId: newId }).where(eq(schema.games.puzzleId, id)).run();
+    tx.delete(schema.puzzles).where(eq(schema.puzzles.id, id)).run();
+  });
+  return { puzzle: r.puzzle, warnings: r.warnings };
+}
+
 export function deletePuzzle(id: string): void {
   getPuzzle(id);
   const used = getDb().select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.puzzleId, id)).get();

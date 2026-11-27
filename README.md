@@ -95,7 +95,34 @@ Mock profiles take a script in `extraParams.script`:
 - `level` is optional, an integer 0–3 (0 yellow, 1 green, 2 blue, 3 purple). Duplicate levels are allowed but produce a warning.
 - All 16 words must be unique after normalisation (trim, collapse whitespace, Unicode NFC, uppercase). The player sees, and must send back, the trimmed display form.
 
-Add puzzles on the **Puzzles** page (paste JSON or upload a `.json` file) or with `POST /api/puzzles`, which also accepts an array. `examples/puzzles.json` is a sample file to upload.
+Add puzzles on the **Puzzles** page (paste JSON or upload a `.json` file) or with `POST /api/puzzles`, which also accepts an array. To fix a stored puzzle, open it and click **Edit**, or `PUT /api/puzzles/:id`. `examples/puzzles.json` is a sample file to upload.
+
+### Adding a new puzzle from pasted text
+
+[prompts/puzzle_converter.md](prompts/puzzle_converter.md) is a prompt that turns the usual written answers for an NYT Connections puzzle into the JSON above. For example, it converts this:
+
+```
+The answers for NYT Connections puzzle No. 1265 (Friday, November 27, 2026) are:
+• Touch lightly: BRUSH, GRAZE, KISS, SKIM
+• Female animals: LEOPARDESS, PEAHEN, QUEEN, VIXEN
+• Endings in parts of the foot: CAMISOLE, MISTLETOE, MONARCH, PINWHEEL
+• Associated with the color purple: ALICE WALKER, FLOWERY LANGUAGE, PRINCE, ROYALTY
+```
+
+1. Copy the whole contents of `prompts/puzzle_converter.md` into any chat model.
+2. Replace the `<paste text here>` line at the bottom with the puzzle text.
+3. Send it. The model replies with only the JSON (or one line starting with `ERROR:` if the text doesn't have 4 groups of 4 unique words).
+4. Open **Puzzles**, click **Add puzzle**, and paste the JSON. Click **Validate** to check it without saving. Fix any errors, then click **Save**. You can also send it with `POST /api/puzzles` or `POST /api/puzzles/validate`.
+5. The puzzle now appears in the **New game** form.
+
+What the prompt does:
+
+- Groups are given levels in the order they appear: 1st is 0 (yellow), 2nd is 1 (green), 3rd is 2 (blue), 4th is 3 (purple). That is the NYT's usual order, from easiest to hardest.
+- The `id` is `nyt-connections-<number>`, for example `nyt-connections-1265`. A puzzle with an id that is already stored is rejected, so re-adding the same puzzle fails safely.
+- Category names and words are copied exactly, with no rewording.
+- To add several puzzles at once, include them all in the input and ask for a JSON array. The API accepts arrays.
+
+Always read the JSON before saving. The validator checks the shape and that the words are unique, but it can't tell whether the model copied a word wrong.
 
 ## Game rules (summary)
 
@@ -119,9 +146,10 @@ All endpoints are under `/api` and use JSON. Errors look like `{"error": {"code"
 | `GET /api/puzzles` | List puzzles. |
 | `POST /api/puzzles` | Create from one puzzle or an array. Returns per-puzzle `results` with `errors` and `warnings`. |
 | `POST /api/puzzles/validate` | Validate without saving. |
-| `GET/DELETE /api/puzzles/:id` | Get / delete. Delete returns 409 if any game uses the puzzle. |
+| `GET/PUT/DELETE /api/puzzles/:id` | Get / replace / delete. `PUT` takes a full puzzle body; a different `id` in the body renames the puzzle (409 if taken) and re-points its games. Past games keep their own snapshot. Delete returns 409 if any game uses the puzzle. |
 | `POST /api/games` | Start a game (config below). Returns `202 {"gameId", "status": "running"}`. With `?wait=true`, runs to completion and returns `200` with the full log. |
 | `GET /api/games` | List games, newest first. Supports `?status=`, `?limit=` (default 20, max 200), and `?offset=`. |
+| `DELETE /api/games/:id` | Delete a finished game and its events. Returns 409 if the game is still running (cancel it first). |
 | `GET /api/games/:id` | Live view: config, status, board, solved groups, mistakes, turns, and summary. The answers appear only once the game has finished. |
 | `GET /api/games/:id/events?after=<seq>` | Events after a sequence number, for polling. |
 | `GET /api/games/:id/log` | Full game log. `?download=1` adds `Content-Disposition: attachment`. Works for running games (partial log). |

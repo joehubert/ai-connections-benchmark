@@ -100,6 +100,7 @@ export default function ModelsPage() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [encryption, setEncryption] = useState(true);
   const [form, setForm] = useState<FormState | null>(null);
+  const [baseline, setBaseline] = useState<FormState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [tests, setTests] = useState<Record<string, TestResult | "running">>({});
@@ -114,6 +115,13 @@ export default function ModelsPage() {
     );
   }, []);
   useEffect(load, [load]);
+
+  const openForm = (f: FormState | null) => {
+    setForm(f);
+    setBaseline(f);
+    setFormError(null);
+  };
+  const dirty = form !== null && JSON.stringify(form) !== JSON.stringify(baseline);
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm((f) => (f ? { ...f, [k]: v } : f));
 
@@ -143,7 +151,7 @@ export default function ModelsPage() {
     try {
       if (form.id) await api(`/api/models/${form.id}`, { method: "PUT", json: body });
       else await api("/api/models", { method: "POST", json: body });
-      setForm(null);
+      openForm(null);
       load();
     } catch (e) {
       setFormError((e as Error).message);
@@ -176,7 +184,12 @@ export default function ModelsPage() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">Model profiles</h1>
-        <button className="btn btn-primary" onClick={() => { setForm({ ...EMPTY }); setFormError(null); }}>
+        <button
+          className="btn btn-primary"
+          disabled={dirty}
+          title={dirty ? "Save or cancel your current changes first" : undefined}
+          onClick={() => openForm({ ...EMPTY })}
+        >
           Add profile
         </button>
       </div>
@@ -194,7 +207,7 @@ export default function ModelsPage() {
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
               <label className="label" htmlFor="f-name">Name</label>
-              <input id="f-name" className="input" value={form.name} onChange={(e) => set("name", e.target.value)} />
+              <input id="f-name" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other" className="input" value={form.name} onChange={(e) => set("name", e.target.value)} />
             </div>
             <div>
               <label className="label" htmlFor="f-provider">Provider</label>
@@ -206,13 +219,13 @@ export default function ModelsPage() {
             </div>
             <div>
               <label className="label" htmlFor="f-model">Model</label>
-              <input id="f-model" className="input" placeholder={MODEL_HINTS[form.provider]} value={form.model} onChange={(e) => set("model", e.target.value)} />
+              <input id="f-model" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other" className="input" placeholder={MODEL_HINTS[form.provider]} value={form.model} onChange={(e) => set("model", e.target.value)} />
             </div>
             {form.provider === "openai_compatible" || isJev ? (
               <div>
                 <label className="label" htmlFor="f-base">Base URL{form.provider === "openai_compatible" ? " (required)" : ""}</label>
                 <input
-                  id="f-base"
+                  id="f-base" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other"
                   className="input"
                   placeholder={isJev ? "https://api.typesafe.ai" : "http://localhost:11434/v1"}
                   value={form.baseUrl}
@@ -229,7 +242,11 @@ export default function ModelsPage() {
                   <input
                     id="f-key"
                     type="password"
-                    autoComplete="off"
+                    name="model-api-key"
+                    autoComplete="new-password"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-form-type="other"
                     className="input"
                     disabled={!encryption}
                     placeholder={form.keySet ? `key set (${form.keyHint}) — leave blank to keep` : encryption ? "" : "unavailable: APP_ENCRYPTION_KEY not set"}
@@ -245,7 +262,7 @@ export default function ModelsPage() {
                 <div>
                   <label className="label" htmlFor="f-env">…or API key environment variable</label>
                   <input
-                    id="f-env"
+                    id="f-env" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other"
                     className="input"
                     placeholder={isJev ? "TYPESAFE_API_KEY" : "e.g. OPENAI_API_KEY"}
                     value={form.apiKeyEnv}
@@ -286,7 +303,7 @@ export default function ModelsPage() {
           <ErrorBox error={formError} />
           <div className="flex gap-2">
             <button className="btn btn-primary" onClick={save}>Save</button>
-            <button className="btn" onClick={() => setForm(null)}>Cancel</button>
+            <button className="btn" onClick={() => openForm(null)}>Cancel</button>
           </div>
         </div>
       )}
@@ -329,7 +346,7 @@ export default function ModelsPage() {
                       <button className="btn" onClick={() => test(p)} disabled={t === "running"}>
                         {t === "running" ? "Testing…" : "Test"}
                       </button>
-                      <button className="btn" onClick={() => { setForm(toForm(p)); setFormError(null); }}>Edit</button>
+                      <button className="btn" onClick={() => openForm(toForm(p))}>Edit</button>
                       <button className="btn btn-danger" onClick={() => remove(p)}>Delete</button>
                     </div>
                     {t && t !== "running" && (

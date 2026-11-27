@@ -163,6 +163,33 @@ describe("puzzles API", () => {
     expect((await call(puzzleById.GET(req(""), ctx("never-saved")))).status).toBe(404);
   });
 
+  it("edits a puzzle in place, keeping its id", async () => {
+    await call(puzzles.POST(req("", "POST", good("p-edit"))));
+    const edited = { ...good("p-edit"), name: "Renamed", groups: good("p-edit").groups.map((g, i) => ({ ...g, level: i, words: g.words.map((w) => `${w}x`) })) };
+    const r = await call(puzzleById.PUT(req("", "PUT", edited), ctx("p-edit")));
+    expect(r.status).toBe(200);
+    const got = await call(puzzleById.GET(req(""), ctx("p-edit")));
+    expect(got.body.name).toBe("Renamed");
+    expect(got.body.groups[0].words[0]).toBe("A1x");
+    // body without an id edits the addressed puzzle
+    const { id: _id, ...noId } = edited;
+    expect((await call(puzzleById.PUT(req("", "PUT", noId), ctx("p-edit")))).status).toBe(200);
+    // invalid content and unknown puzzle are rejected
+    expect((await call(puzzleById.PUT(req("", "PUT", { ...edited, groups: edited.groups.slice(1) }), ctx("p-edit")))).status).toBe(400);
+    expect((await call(puzzleById.PUT(req("", "PUT", edited), ctx("nope")))).status).toBe(404);
+    expect((await call(puzzleById.GET(req(""), ctx("p-edit")))).body.name).toBe("Renamed");
+  });
+
+  it("changes a puzzle's id, rejecting collisions", async () => {
+    await call(puzzles.POST(req("", "POST", [good("p-old"), good("p-taken")])));
+    expect((await call(puzzleById.PUT(req("", "PUT", good("p-taken")), ctx("p-old")))).status).toBe(409);
+    const r = await call(puzzleById.PUT(req("", "PUT", { ...good("p-new"), name: "Moved" }), ctx("p-old")));
+    expect(r.status).toBe(200);
+    expect(r.body.puzzle.id).toBe("p-new");
+    expect((await call(puzzleById.GET(req(""), ctx("p-old")))).status).toBe(404);
+    expect((await call(puzzleById.GET(req(""), ctx("p-new")))).body.name).toBe("Moved");
+  });
+
   it("deletes unused puzzles; 409 when used by a game", async () => {
     await call(puzzles.POST(req("", "POST", good("p-del"))));
     expect((await call(puzzleById.DELETE(req(""), ctx("p-del")))).status).toBe(200);
@@ -176,6 +203,15 @@ describe("puzzles API", () => {
 });
 
 describe("games API", () => {
+  it("deletes a finished game with its events; unknown id is 404", async () => {
+    const r = await call(games.POST(req("/api/games?wait=true", "POST", { puzzleId: "example-001", playerProfileId: await profileId("Mock solver"), judgeProfileId: await profileId("Mock judge") })));
+    const id = r.body.gameId;
+    expect(id).toBeTruthy();
+    expect((await call(gameById.DELETE(req("", "DELETE"), ctx(id)))).status).toBe(200);
+    expect((await call(gameById.GET(req(""), ctx(id)))).status).toBe(404);
+    expect((await call(gameById.DELETE(req("", "DELETE"), ctx(id)))).status).toBe(404);
+  });
+
   it("runs a full game with ?wait=true and returns a section 11 log with no secrets", async () => {
     const playerProfileId = await profileId("Mock solver");
     const judgeProfileId = await profileId("Mock judge");
