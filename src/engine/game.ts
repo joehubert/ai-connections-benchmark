@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { evaluateGuess } from "./evaluate";
 import { assembleLog } from "./log";
-import { parsePlayerReply, setKey } from "./parse";
+import { parseDebriefReply, parsePlayerReply, setKey } from "./parse";
 import { isAbortError, JudgeParseError, ProviderError } from "./ports";
 import type { ChatAdapter, ChatResponse, JudgeAdapter, JudgeResult } from "./ports";
-import { buildPlayerState, sha256, stateMessage } from "./prompts";
+import { buildPlayerState, debriefMessage, sha256, stateMessage } from "./prompts";
+import type { DebriefGuessRecap } from "./prompts";
 import { normalizeWord } from "./puzzle";
 import { isJudgeOnly } from "./providers";
 import { randomSeed, seededShuffle } from "./shuffle";
@@ -12,6 +13,8 @@ import { levelToColor } from "./types";
 import type {
   AttemptOutcome,
   ChatMessage,
+  DebriefAttempt,
+  DebriefRecord,
   GameConfig,
   GameErrorInfo,
   GameEvent,
@@ -36,6 +39,22 @@ export interface RunGameDeps {
 export const DEFAULT_RETRY_DELAYS_MS = [2000, 4000, 8000];
 const MAX_JUDGE_PARSE_RETRIES = 2;
 const MAX_RETRY_AFTER_MS = 60_000;
+/**
+ * Replies cut off at the output token limit cost no mistake and use no retries,
+ * because running out of tokens is a setup problem, not bad play. After this many
+ * in one turn the game ends with an error instead of looping.
+ */
+export const MAX_TRUNCATED_PER_TURN = 3;
+
+export const TRUNCATED_ERROR =
+  "Your reply was cut off because it reached the output token limit, so no guess was received. " +
+  "This did not cost a mistake. Think more briefly and reply with the JSON guess sooner.";
+
+/** History text for a reply; never empty, since some providers reject empty assistant turns. */
+function historyText(resp: ChatResponse): string {
+  if (resp.text.trim()) return resp.text;
+  return resp.truncated ? "(no reply: cut off at the output token limit)" : "(empty reply)";
+}
 
 class CancelledError extends Error {
   constructor() {
@@ -77,7 +96,10 @@ async function withProviderRetries<T>(fn: () => Promise<T>, delays: number[], si
 
 function toErrorInfo(e: unknown): GameErrorInfo {
   if (e instanceof ProviderError) return { kind: e.kind, message: e.message, providerStatus: e.status };
-  if (e instanceof Error) return { kind: "internal", message: e.message, providerStatus: null };
+  if (e instanceof Error) {
+    const kind = (e as Error & { errorKind?: string }).errorKind ?? "internal";
+    return { kind, message: e.message, providerStatus: null };
+  }
   return { kind: "internal", message: String(e), providerStatus: null };
 }
 
@@ -173,6 +195,82 @@ async function runJudge(
   };
 }
 
+/**
+ * Guide section 11: ask the player how it solved the puzzle and whether it
+ * searched the web. Never throws and never changes the game result.
+ */
+async function runDebrief(args: {
+  config: GameConfig;
+  deps: RunGameDeps;
+  conversation: ChatMessage[];
+  result: "won" | "lost";
+  groupsSolved: number;
+  mistakesMade: number;
+  myGuesses: DebriefGuessRecap[];
+  delays: number[];
+}): Promise<DebriefRecord> {
+  const { config, deps, conversation, delays } = args;
+  const signal = deps.signal;
+  const attempts: DebriefAttempt[] = [];
+  const record = (status: DebriefRecord["status"], extra: Partial<DebriefRecord> = {}): DebriefRecord => ({
+    status,
+    howSolved: null,
+    usedWebSearch: null,
+    warnings: [],
+    attempts,
+    ...extra,
+  });
+  let lastError: string | null = null;
+  for (let retries = config.maxInvalidRetries; ; retries--) {
+    if (signal?.aborted) return record("cancelled");
+    const content = debriefMessage({
+      result: args.result,
+      groupsSolved: args.groupsSolved,
+      mistakesMade: args.mistakesMade,
+      lastError,
+      retriesRemaining: retries,
+      yourGuesses: config.conversationMode === "stateless" ? args.myGuesses : undefined,
+    });
+    const userMsg: ChatMessage = { role: "user", content };
+    let messages: ChatMessage[];
+    if (config.conversationMode === "history") {
+      conversation.push(userMsg);
+      messages = conversation.map((m) => ({ ...m }));
+    } else {
+      messages = [userMsg];
+    }
+    const attempt: DebriefAttempt = {
+      attempt: attempts.length + 1,
+      messageSent: content,
+      messagesInRequest: messages.length,
+      rawResponse: null,
+      error: null,
+      latencyMs: null,
+      usage: null,
+    };
+    attempts.push(attempt);
+    let resp: ChatResponse;
+    try {
+      resp = await withProviderRetries(() => deps.player.complete({ system: deps.playerGuide, messages, signal }), delays, signal);
+    } catch (e) {
+      if (e instanceof CancelledError || isAbortError(e, signal)) return record("cancelled");
+      const info = toErrorInfo(e);
+      attempt.error = `Provider error (${info.kind}): ${info.message}`;
+      return record("error");
+    }
+    if (config.conversationMode === "history") conversation.push({ role: "assistant", content: historyText(resp) });
+    Object.assign(attempt, { rawResponse: resp.text, latencyMs: resp.latencyMs, usage: resp.usage ?? null });
+    const parsed = parseDebriefReply(resp.text);
+    if (parsed.kind === "valid") {
+      return record("ok", { howSolved: parsed.howSolved, usedWebSearch: parsed.usedWebSearch, warnings: parsed.warnings });
+    }
+    const error = resp.truncated ? TRUNCATED_ERROR : parsed.error;
+    attempt.error = error;
+    if (retries === 0) return record("invalid");
+    lastError = error;
+  }
+}
+
 /** Run one game to completion (section 6). Always resolves with a log unless the config is invalid. */
 export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<GameLog> {
   validateGameConfig(config);
@@ -220,6 +318,7 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
   const previous: { words: string[]; result: ScoredResult }[] = [];
   const previousKeys = new Set<string>();
   const conversation: ChatMessage[] = [];
+  const myGuesses: DebriefGuessRecap[] = [];
   let mistakes = 0;
   let lastResult: AttemptOutcome | null = null;
   let lastError: string | null = null;
@@ -229,6 +328,7 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
     while (solved.length < puzzle.groups.length && mistakes < config.maxMistakes) {
       turnNo++;
       let retries = config.maxInvalidRetries;
+      let truncatedThisTurn = 0;
       for (let attemptNo = 1; ; attemptNo++) {
         if (signal?.aborted) throw new CancelledError();
         const state = buildPlayerState({
@@ -267,7 +367,7 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
           }
           throw e;
         }
-        if (config.conversationMode === "history") conversation.push({ role: "assistant", content: resp.text });
+        if (config.conversationMode === "history") conversation.push({ role: "assistant", content: historyText(resp) });
 
         const parsed = parsePlayerReply(resp.text, {
           remainingTiles: remaining,
@@ -284,6 +384,24 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
           usage: resp.usage ?? null,
           raw: resp.raw,
         };
+
+        // A cut-off reply that still parses (e.g. JSON complete, trailing text lost) is accepted.
+        if (parsed.kind === "invalid" && resp.truncated) {
+          truncatedThisTurn++;
+          await emit({ type: "attempt_completed", payload: { ...base, outcome: "truncated", error: TRUNCATED_ERROR } });
+          lastResult = "truncated";
+          lastError = TRUNCATED_ERROR;
+          if (truncatedThisTurn >= MAX_TRUNCATED_PER_TURN) {
+            throw Object.assign(
+              new Error(
+                `The player's reply hit the output token limit (${config.playerProfile.maxOutputTokens} tokens) ` +
+                  `${truncatedThisTurn} times in turn ${turnNo}. Raise "Max output tokens" on the player's model profile and rerun.`,
+              ),
+              { errorKind: "output_truncated" },
+            );
+          }
+          continue;
+        }
 
         if (parsed.kind !== "valid") {
           await emit({ type: "attempt_completed", payload: { ...base, outcome: parsed.kind, error: parsed.error } });
@@ -315,6 +433,7 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
           mistakes++;
         }
         previous.push({ words: g.words, result: ev.result });
+        myGuesses.push({ words: g.words, connection: g.connection, reasoning: g.reasoning, result: ev.result });
         previousKeys.add(setKey(g.words));
 
         const guess: Omit<Guess, "connectionCorrect" | "judge"> = {
@@ -344,10 +463,19 @@ export async function runGame(config: GameConfig, deps: RunGameDeps): Promise<Ga
         break;
       }
     }
-    await emit({
-      type: "game_finished",
-      payload: { status: solved.length === puzzle.groups.length ? "won" : "lost", endedAt: now().toISOString() },
+    const finalStatus = solved.length === puzzle.groups.length ? "won" : "lost";
+    const debrief = await runDebrief({
+      config,
+      deps,
+      conversation,
+      result: finalStatus,
+      groupsSolved: solved.length,
+      mistakesMade: mistakes,
+      myGuesses,
+      delays,
     });
+    await emit({ type: "debrief_completed", payload: { debrief } });
+    await emit({ type: "game_finished", payload: { status: finalStatus, endedAt: now().toISOString() } });
   } catch (e) {
     if (e instanceof CancelledError || isAbortError(e, signal)) {
       await emit({ type: "game_cancelled", payload: { endedAt: now().toISOString() } });

@@ -236,6 +236,7 @@ export function getGameView(id: string) {
     mistakesMade: log.summary.mistakesMade,
     turns: log.turns.map((t) => ({ ...t, attempts: t.attempts.map(({ raw: _raw, ...a }) => a) })),
     summary: log.summary,
+    debrief: log.debrief,
     // The answer grid is only revealed once the game is over.
     answers: finished ? log.puzzle.groups.map((pg) => ({ ...pg, color: levelToColor(pg.level) })) : null,
     error: log.error,

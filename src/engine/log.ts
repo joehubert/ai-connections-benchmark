@@ -1,6 +1,7 @@
 import { stateMessage } from "./prompts";
 import type {
   ChatMessage,
+  DebriefRecord,
   GameErrorInfo,
   GameEvent,
   GameLog,
@@ -32,6 +33,7 @@ export function assembleLog(events: GameEvent[], opts: { statusOverride?: GameSt
   let status: GameStatus = "running";
   let endedAt: string | null = null;
   let error: GameErrorInfo | null = null;
+  let debrief: DebriefRecord | null = null;
 
   for (const e of events) {
     switch (e.type) {
@@ -94,6 +96,9 @@ export function assembleLog(events: GameEvent[], opts: { statusOverride?: GameSt
         }
         break;
       }
+      case "debrief_completed":
+        debrief = e.payload.debrief;
+        break;
       case "game_finished":
         status = e.payload.status;
         endedAt = e.payload.endedAt;
@@ -121,6 +126,10 @@ export function assembleLog(events: GameEvent[], opts: { statusOverride?: GameSt
       if (a.rawResponse !== null) conversation.push({ role: "assistant", content: a.rawResponse });
     }
   }
+  for (const a of debrief?.attempts ?? []) {
+    conversation.push({ role: "user", content: a.messageSent });
+    if (a.rawResponse !== null) conversation.push({ role: "assistant", content: a.rawResponse });
+  }
 
   const solvedGroupsInOrder = turns
     .filter((t) => t.guess?.result === "correct" && t.guess.matchedGroup)
@@ -143,12 +152,13 @@ export function assembleLog(events: GameEvent[], opts: { statusOverride?: GameSt
     turns,
     conversation,
     result: { solvedGroupsInOrder, unsolvedGroups },
-    summary: computeSummary(turns),
+    debrief,
+    summary: computeSummary(turns, debrief),
     error,
   };
 }
 
-export function computeSummary(turns: Turn[]): GameSummary {
+export function computeSummary(turns: Turn[], debrief: DebriefRecord | null = null): GameSummary {
   const sm: GameSummary = {
     groupsSolved: 0,
     mistakesMade: 0,
@@ -162,16 +172,22 @@ export function computeSummary(turns: Turn[]): GameSummary {
     rejectedReplies: 0,
     invalidReplies: 0,
     alreadyGuessedReplies: 0,
+    truncatedReplies: 0,
     penalties: 0,
     playerAttempts: 0,
     playerTokens: { input: 0, output: 0 },
     judgeTokens: { input: 0, output: 0 },
+    howSolved:
+      debrief?.status === "ok" && debrief.howSolved !== null && debrief.usedWebSearch !== null
+        ? { description: debrief.howSolved, usedWebSearch: debrief.usedWebSearch }
+        : null,
   };
   for (const t of turns) {
     for (const a of t.attempts) {
       sm.playerAttempts++;
       if (a.outcome === "invalid") sm.invalidReplies++;
       if (a.outcome === "already_guessed") sm.alreadyGuessedReplies++;
+      if (a.outcome === "truncated") sm.truncatedReplies++;
       sm.playerTokens.input += a.usage?.inputTokens ?? 0;
       sm.playerTokens.output += a.usage?.outputTokens ?? 0;
     }
@@ -199,6 +215,11 @@ export function computeSummary(turns: Turn[]): GameSummary {
       }
     }
   }
-  sm.rejectedReplies = sm.invalidReplies + sm.alreadyGuessedReplies;
+  // Debrief calls are player spend too, though not game attempts.
+  for (const a of debrief?.attempts ?? []) {
+    sm.playerTokens.input += a.usage?.inputTokens ?? 0;
+    sm.playerTokens.output += a.usage?.outputTokens ?? 0;
+  }
+  sm.rejectedReplies = sm.invalidReplies + sm.alreadyGuessedReplies + sm.truncatedReplies;
   return sm;
 }

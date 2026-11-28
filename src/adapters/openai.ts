@@ -8,7 +8,7 @@ import type { AdapterOptions } from "./http";
 const OPENAI_BASE = "https://api.openai.com/v1";
 
 interface ChatCompletion {
-  choices?: { message?: { content?: string | { type?: string; text?: string }[] | null; refusal?: string | null } }[];
+  choices?: { finish_reason?: string | null; message?: { content?: string | { type?: string; text?: string }[] | null; refusal?: string | null } }[];
   usage?: { prompt_tokens?: number; completion_tokens?: number };
 }
 
@@ -65,6 +65,7 @@ export class OpenAIChatAdapter implements ChatAdapter {
       usage: { inputTokens: data.usage?.prompt_tokens, outputTokens: data.usage?.completion_tokens },
       latencyMs: res.latencyMs,
       raw: data,
+      truncated: data.choices[0]?.finish_reason === "length",
     };
   }
 }

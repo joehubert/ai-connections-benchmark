@@ -42,7 +42,7 @@ The application exists to produce evaluation data about how well different AI mo
 | **Model profile** | Saved settings for calling one model: provider, model name, endpoint, API key, parameters. |
 | **Attempt** | One request to the player and its reply. |
 | **Scored guess** | A valid, non-repeated guess that the engine evaluates as `correct`, `one_away`, or `incorrect`. |
-| **Rejected reply** | A reply that is `invalid` (unusable) or `already_guessed` (repeats a previous scored guess). |
+| **Rejected reply** | A reply that is `invalid` (unusable), `already_guessed` (repeats a previous scored guess), or `truncated` (cut off at the output token limit; never costs a mistake, see 6.5a). |
 | **Turn** | A sequence of attempts that ends in either one scored guess or one retry-exhaustion penalty. |
 | **Mistake** | A scored guess that is `one_away` or `incorrect`, or a retry-exhaustion penalty. |
 
@@ -166,8 +166,8 @@ Reject a puzzle, with a clear message naming the problem, if:
   "apiKey": "sk-...",
   "apiKeyEnv": null,
   "temperature": 0,
-  "maxOutputTokens": 2000,
-  "timeoutMs": 120000,
+  "maxOutputTokens": 16000,
+  "timeoutMs": 300000,
   "extraParams": {}
 }
 ```
@@ -182,8 +182,8 @@ Reject a puzzle, with a clear message naming the problem, if:
 | `apiKey` | One of `apiKey` / `apiKeyEnv` (except `mock`, and `openai_compatible` endpoints that need no key) | Stored encrypted (section 12). |
 | `apiKeyEnv` | | Name of an environment variable holding the key, as an alternative to storing it. |
 | `temperature` | No | If `null` or omitted, don't send it (some models reject it). |
-| `maxOutputTokens` | No | Default 2000. |
-| `timeoutMs` | No | Default 120000. |
+| `maxOutputTokens` | No | Default 16000. Thinking tokens count against it on reasoning models. |
+| `timeoutMs` | No | Default 300000. |
 | `extraParams` | No | Object merged into the provider request body as-is, for provider-specific options (e.g. reasoning effort). |
 
 Any chat-model profile (`openai`, `anthropic`, `google`, `openai_compatible`, `mock`) can be used as either player or judge; there is no role field. A `typesafe` profile is judge-only: the API must reject it as `playerProfileId` (400), and the UI must leave it out of the player list.
@@ -243,6 +243,10 @@ while unsolved groups remain and mistakesMade < maxMistakes:
         append the reply text as an assistant message
         if provider error: handle per 6.8
         result = parse and validate reply        # 6.5
+        if result is invalid and the provider hit its output token limit:   # 6.5a
+            record the attempt as "truncated" (no retry used, no mistake)
+            if this is the 3rd truncated reply this turn: end the game with status "error"
+            continue
         if result is rejected (invalid / already_guessed):
             record the attempt
             if retriesRemaining == 0:
@@ -301,7 +305,7 @@ The state sent in each `user` message:
 - `remaining_tiles`: display forms, in board order.
 - `solved_groups`: in the order solved, with the official category, color (or `null`), and the group's words in puzzle order.
 - `previous_guesses`: scored guesses only, in order, with the words as the player sent them mapped to display forms. Results are `correct`, `one_away`, or `incorrect`. The player's connection and reasoning are **not** included.
-- `last_result`: `null` on the first attempt of the game; otherwise the outcome of the previous attempt: `correct`, `one_away`, `incorrect`, `invalid`, or `already_guessed`.
+- `last_result`: `null` on the first attempt of the game; otherwise the outcome of the previous attempt: `correct`, `one_away`, `incorrect`, `invalid`, `already_guessed`, or `truncated`.
 - `last_error`: a short, specific message when `last_result` is `invalid` or `already_guessed` (e.g. `"\"words\" must contain exactly 4 tiles; you sent 3."`, `"\"HORSES\" is not on the board."`, `"You already guessed this set of four."`), otherwise `null`.
 - `retries_remaining`: rejected replies still allowed this turn before a penalty.
 - The judge's verdicts are **never** revealed to the player.
@@ -322,6 +326,12 @@ The state sent in each `user` message:
 3. Check the words against the board, in normalised form. Reject as `invalid` if any word isn't in `remaining_tiles` (including words from solved groups), or the same tile appears twice.
 4. If the set of 4 (as a set, order ignored) equals a previous **scored** guess, reject as `already_guessed`.
 5. Otherwise it is a valid guess. Map each word to its display form.
+
+### 6.5a Truncated replies
+Adapters report when the provider stopped at the output token limit (OpenAI `finish_reason: "length"`, Gemini `finishReason: "MAX_TOKENS"`, Anthropic `stop_reason: "max_tokens"`). Reasoning models spend thinking tokens against `maxOutputTokens`, so a low limit can leave nothing for the answer. Running out of tokens is a configuration problem, not play, so:
+- A truncated reply that fails to parse is recorded with outcome `truncated`. It costs no mistake and uses no retry. `last_error` tells the player its reply was cut off and to answer more briefly. (A truncated reply that still parses is accepted normally.)
+- After 3 truncated replies in one turn, the game ends with status `error` (`error.kind: "output_truncated"`), naming the token limit so the profile can be fixed.
+- In `history` mode an empty truncated reply is sent back as a short placeholder, because some providers reject empty assistant messages.
 
 ### 6.6 Evaluating a valid guess
 - `correct`: the 4 tiles are exactly the words of one unsolved group.
@@ -739,6 +749,7 @@ Write Vitest tests for the engine using the mock adapter. Required cases:
 5. Invalid replies: non-JSON, fenced JSON (accepted), 3 words, unknown word, duplicate word, word from a solved group, missing `connection`, `word_links` keys not matching `words`. Each gives a specific `last_error`.
 6. Retry exhaustion: with `maxInvalidRetries = 2`, three rejected replies in one turn produce one penalty mistake; retries reset next turn; with `maxInvalidRetries = 0`, the first rejection is a penalty.
 7. Missing `confidence` or `reasoning` produces a warning, not a rejection.
+7a. Truncation: an unparsable reply flagged as truncated is recorded as `truncated`, costs no mistake or retry, and three in one turn end the game with status `error`.
 8. Judge: `yes` → `connectionCorrect: true`; `no` → `false`; unparsable 3 times → `null` with `judge.status: "error"` and the game continues.
 9. Judge request contains only the official category and the player's connection, for both the chat judge and the Jev judge.
 10. Conversation: in `history` mode, the Nth player request contains all earlier user/assistant messages in order, including rejected replies, and never any judge output; in `stateless` mode it contains exactly one user message.

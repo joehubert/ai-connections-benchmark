@@ -12,6 +12,8 @@ export interface ChatResponse {
   usage?: Usage;
   latencyMs: number;
   raw: unknown;
+  /** True when the provider stopped because it hit the output token limit. */
+  truncated?: boolean;
 }
 
 export interface ChatAdapter {

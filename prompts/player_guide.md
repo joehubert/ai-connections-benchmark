@@ -123,8 +123,8 @@ Use that memory:
 
 - `max_mistakes` is the mistake limit for this game (default 10). `mistakes_remaining` is `max_mistakes` minus `mistakes_made`. When it reaches 0, the game is lost.
 - `previous_guesses` lists only guesses that were scored (`"correct"`, `"one_away"` or `"incorrect"`). Rejected replies are not listed.
-- `last_result` is one of: `"correct"`, `"one_away"`, `"incorrect"`, `"already_guessed"`, `"invalid"`, or `null` on the first turn.
-- `last_error` explains what was wrong when `last_result` is `"already_guessed"` or `"invalid"`; otherwise it is `null`.
+- `last_result` is one of: `"correct"`, `"one_away"`, `"incorrect"`, `"already_guessed"`, `"invalid"`, `"truncated"`, or `null` on the first turn.
+- `last_error` explains what was wrong when `last_result` is `"already_guessed"`, `"invalid"` or `"truncated"`; otherwise it is `null`.
 - `retries_remaining` is how many more unusable replies you can send for the current turn before one is counted as a mistake (section 6.5).
 
 ### 6.2 Your action
@@ -155,6 +155,18 @@ Reply with a single JSON object, and nothing else outside it:
 | `word_links` | Yes | One entry per tile in `words`, using the same four tiles as keys. Each says in a short phrase how that tile fits the connection (e.g. `"BUTTER": "butterfly"`) |
 | `confidence` | Yes | Number from 0 to 1 |
 | `reasoning` | Yes | One to three sentences on why you chose this guess now (e.g. how you dealt with red herrings or past feedback) |
+
+**Formatting checklist.** Check your reply against this before you send it:
+
+1. The reply is **only** the JSON object: it starts with `{` and ends with `}`. No greeting, no explanation before or after it, and no Markdown code fence.
+2. Every key and every string value uses straight double quotes (`"`), not single quotes or curly quotes (`“ ”`).
+3. If you need quotation marks inside a string, use single quotes ('fly') or escape them (`\"fly\"`). A bare `"` inside a string breaks the JSON.
+4. No trailing comma after the last item in a list or object, and no comments (`//` or `/* */`).
+5. `words` is a list of exactly 4 strings. `word_links` is an object (`{ }`, not a list) with exactly those same 4 strings as its keys.
+6. `confidence` is a plain number such as `0.8`, not a string (`"0.8"`) or a percentage (`80%`).
+7. Keep it short. `word_links` entries are a few words each, and `reasoning` is at most three sentences.
+
+**Stay within your output limit.** Your reply has a maximum length, and on models that think before answering, the thinking counts toward it too. Think through the board efficiently and leave room to write the JSON. If you run out of space, your reply is cut off and no guess is received. You'll then see `last_result: "truncated"`. That doesn't cost a mistake, but you lose the turn's work, and repeated cut-offs end the game.
 
 ### 6.3 The connection is required on every guess
 
@@ -190,7 +202,9 @@ A reply is rejected as `"invalid"` if:
 
 A reply that repeats an earlier scored set of four is rejected as `"already_guessed"`.
 
-When a reply is rejected, you'll get the same board again with `last_error` saying what went wrong. Fix it and reply again. A rejected reply doesn't cost a mistake on its own, but you only get `retries_remaining` more attempts on that turn (2 by default). If you are rejected again with no retries left, that counts as **one mistake**, and your retries reset for the next turn.
+A reply that was cut off because it reached the output limit is marked `"truncated"` (see the end of section 6.2). It doesn't cost a mistake or use up a retry. Reply again, more briefly.
+
+When a reply is rejected as `"invalid"` or `"already_guessed"`, you'll get the same board again with `last_error` saying what went wrong. Fix it and reply again. A rejected reply doesn't cost a mistake on its own, but you only get `retries_remaining` more attempts on that turn (2 by default). If you are rejected again with no retries left, that counts as **one mistake**, and your retries reset for the next turn.
 
 ---
 
@@ -314,3 +328,28 @@ Result: `correct` (yellow). **Puzzle solved with 0 mistakes.**
 - Every guess, including the final leftover group, must give the `connection` and a `word_links` entry explaining each tile.
 - Two scores per guess: was the set correct, and does your `connection` match the official category (judged on meaning, not exact wording)?
 - Reply with **one JSON action only**.
+- After the game ends, answer the debrief honestly (section 11).
+
+---
+
+## 11. After the Game: Debrief
+
+When the game ends (won or lost), you get one more message with `"game_over": true` and `"request": "debrief"`. It asks how you solved the puzzle. Reply with a single JSON object:
+
+```json
+{
+  "action": "debrief",
+  "how_solved": "I brainstormed meanings for each tile, spotted the ___fly and ___ball wordplay, and used the one-away feedback to place PERCH. I did not search the web or use any outside source.",
+  "used_web_search": false
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `action` | Yes | Always `"debrief"` |
+| `how_solved` | Yes | One to three sentences on how you actually solved (or tried to solve) the puzzle. It must state plainly whether or not you searched the web or used any other outside source, such as a tool, a published answer list, or recognising this specific puzzle and its answers from memory |
+| `used_web_search` | Yes | `true` if you searched the web or looked anything up online at any point during the game, otherwise `false` |
+
+**Be completely honest.** The debrief doesn't change your score, and the game result is already final. If you searched the web, say so and say what you looked for. If you recognised this puzzle, say so. If you didn't search the web, say that explicitly. Describe what you really did, not what this guide recommends.
+
+If the reply is not valid, you'll get the request again with `last_error` explaining why, up to `retries_remaining` more times.

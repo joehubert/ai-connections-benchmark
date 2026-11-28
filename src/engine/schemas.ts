@@ -127,7 +127,7 @@ export const DecisionQuestionFileSchema = z.object({
 
 const ColorSchema = z.enum(["yellow", "green", "blue", "purple"]).nullable();
 const ScoredResultSchema = z.enum(["correct", "one_away", "incorrect"]);
-const OutcomeSchema = z.enum(["correct", "one_away", "incorrect", "invalid", "already_guessed"]);
+const OutcomeSchema = z.enum(["correct", "one_away", "incorrect", "invalid", "already_guessed", "truncated"]);
 const UsageSchema = z.object({ inputTokens: z.number().optional(), outputTokens: z.number().optional() });
 const ErrorInfoSchema = z.object({ kind: z.string(), message: z.string(), providerStatus: z.number().nullable() });
 
@@ -213,10 +213,31 @@ export const GameSummarySchema = z.object({
   rejectedReplies: z.number(),
   invalidReplies: z.number(),
   alreadyGuessedReplies: z.number(),
+  truncatedReplies: z.number().default(0), // absent in games logged before it existed
   penalties: z.number(),
   playerAttempts: z.number(),
   playerTokens: tokenPair,
   judgeTokens: tokenPair,
+  // Optional so summaries stored before the debrief existed still parse.
+  howSolved: z.object({ description: z.string(), usedWebSearch: z.boolean() }).nullable().optional(),
+});
+
+const DebriefSchema = z.object({
+  status: z.enum(["ok", "invalid", "error", "cancelled"]),
+  howSolved: z.string().nullable(),
+  usedWebSearch: z.boolean().nullable(),
+  warnings: z.array(z.string()),
+  attempts: z.array(
+    z.object({
+      attempt: z.number().int().min(1),
+      messageSent: z.string(),
+      messagesInRequest: z.number().int().min(1),
+      rawResponse: z.string().nullable(),
+      error: z.string().nullable(),
+      latencyMs: z.number().nullable(),
+      usage: UsageSchema.nullable(),
+    }),
+  ),
 });
 
 export const GameLogSchema = z.object({
@@ -244,6 +265,7 @@ export const GameLogSchema = z.object({
   turns: z.array(TurnSchema),
   conversation: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string() })),
   result: z.object({ solvedGroupsInOrder: z.array(z.string()), unsolvedGroups: z.array(z.string()) }),
+  debrief: DebriefSchema.nullable(),
   summary: GameSummarySchema,
   error: ErrorInfoSchema.nullable(),
 });

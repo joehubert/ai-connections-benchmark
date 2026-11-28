@@ -80,6 +80,39 @@ describe("OpenAI adapter", () => {
   });
 });
 
+describe("truncation detection", () => {
+  it("OpenAI: finish_reason length", async () => {
+    const f = fakeFetch((_, n) => json({ choices: [{ finish_reason: n === 1 ? "length" : "stop", message: { content: null } }] }));
+    const a = createAdapter(profile({}), { fetchImpl: f.impl });
+    expect((await a.complete(REQ)).truncated).toBe(true);
+    expect((await a.complete(REQ)).truncated).toBe(false);
+  });
+
+  it("Google: finishReason MAX_TOKENS", async () => {
+    const f = fakeFetch((_, n) => json({ candidates: [{ finishReason: n === 1 ? "MAX_TOKENS" : "STOP", content: { parts: [{ text: "{" }] } }] }));
+    const a = createAdapter(profile({ provider: "google", model: "gemini-x", apiKey: "AIzaFAKEFAKEFAKEFAKE" }), { fetchImpl: f.impl });
+    expect((await a.complete(REQ)).truncated).toBe(true);
+    expect((await a.complete(REQ)).truncated).toBe(false);
+  });
+
+  it("Anthropic: stop_reason max_tokens", async () => {
+    const f = fakeFetch((_, n) =>
+      json({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude-x",
+        content: [{ type: "text", text: "{" }],
+        stop_reason: n === 1 ? "max_tokens" : "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }),
+    );
+    const a = createAdapter(profile({ provider: "anthropic", model: "claude-x", apiKey: "sk-ant-abcdefghijklmnop" }), { fetchImpl: f.impl });
+    expect((await a.complete(REQ)).truncated).toBe(true);
+    expect((await a.complete(REQ)).truncated).toBe(false);
+  });
+});
+
 describe("Anthropic adapter", () => {
   it("puts system top-level and returns text blocks only", async () => {
     const f = fakeFetch(() =>

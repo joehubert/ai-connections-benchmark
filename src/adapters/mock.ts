@@ -14,13 +14,17 @@ const ScriptedErrorSchema = z.object({
   }),
 });
 
+// A reply cut off at the output token limit (simulates finish_reason "length").
+const ScriptedTruncatedSchema = z.object({ truncated: z.literal(true), text: z.string().default("") });
+
 const delay = { delayMs: z.number().int().min(0).max(60000).optional() }; // simulated latency
 
 export const MockScriptSchema = z.discriminatedUnion("mode", [
   z.object({
     mode: z.literal("scripted"),
-    // Each entry is a reply string, or {"error": {...}} to simulate a provider error.
-    responses: z.array(z.union([z.string(), ScriptedErrorSchema])),
+    // Each entry is a reply string, {"error": {...}} to simulate a provider error,
+    // or {"truncated": true, "text": "..."} to simulate hitting the output token limit.
+    responses: z.array(z.union([z.string(), ScriptedErrorSchema, ScriptedTruncatedSchema])),
     ...delay,
   }),
   z.object({
@@ -66,7 +70,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function lastUserState(req: ChatRequest): { remaining_tiles?: unknown } | null {
+function lastUserState(req: ChatRequest): { remaining_tiles?: unknown; game_over?: unknown } | null {
   const last = [...req.messages].reverse().find((m) => m.role === "user");
   if (!last) return null;
   try {
@@ -90,6 +94,19 @@ export class MockAdapter implements ChatAdapter {
     if (s?.delayMs) await sleep(s.delayMs, req.signal);
     const state = lastUserState(req);
 
+    // Post-game debrief (guide section 11): the solver reads answers from its script.
+    if (s?.mode === "solver" && state?.game_over === true) {
+      return ok(
+        JSON.stringify({
+          action: "debrief",
+          how_solved: "Mock solver: I read the answer groups from my configured puzzle script and submitted each one; I did not search the web.",
+          used_web_search: false,
+        }),
+        req,
+        started,
+      );
+    }
+
     // Connection tests (and any non-game prompt) get a plain OK.
     if (!s || (s.mode === "solver" && !Array.isArray(state?.remaining_tiles))) return ok("OK", req, started);
 
@@ -99,6 +116,7 @@ export class MockAdapter implements ChatAdapter {
         throw new ProviderError("bad_request", `Mock script exhausted after ${s.responses.length} responses`);
       }
       if (typeof next === "string") return ok(next, req, started);
+      if ("truncated" in next) return { ...ok(next.text, req, started), truncated: true };
       throw new ProviderError(next.error.kind, next.error.message ?? `Mock ${next.error.kind} error`, { status: next.error.status });
     }
 

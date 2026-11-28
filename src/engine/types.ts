@@ -76,7 +76,8 @@ export interface GameConfig {
 }
 
 export type ScoredResult = "correct" | "one_away" | "incorrect";
-export type RejectedOutcome = "invalid" | "already_guessed";
+/** "truncated": the reply hit the output token limit. It never costs a mistake. */
+export type RejectedOutcome = "invalid" | "already_guessed" | "truncated";
 export type AttemptOutcome = ScoredResult | RejectedOutcome;
 
 export interface ChatMessage {
@@ -151,7 +152,7 @@ export interface Guess extends ParsedGuess {
 
 export interface Penalty {
   reason: "retries_exhausted";
-  lastOutcome: RejectedOutcome;
+  lastOutcome: Exclude<RejectedOutcome, "truncated">; // truncation never penalises
 }
 
 export interface Turn {
@@ -171,6 +172,37 @@ export interface GameErrorInfo {
   providerStatus: number | null;
 }
 
+/** One request/reply in the post-game debrief. */
+export interface DebriefAttempt {
+  attempt: number;
+  messageSent: string;
+  messagesInRequest: number;
+  rawResponse: string | null;
+  error: string | null;
+  latencyMs: number | null;
+  usage: Usage | null;
+}
+
+export type DebriefStatus = "ok" | "invalid" | "error" | "cancelled";
+
+/**
+ * After a won or lost game the player is asked how it solved the puzzle and
+ * whether it searched the web. Self-reported; never affects the score.
+ */
+export interface DebriefRecord {
+  status: DebriefStatus;
+  howSolved: string | null;
+  usedWebSearch: boolean | null;
+  warnings: string[];
+  attempts: DebriefAttempt[];
+}
+
+/** The player's self-reported method, copied from a successful debrief. */
+export interface HowSolved {
+  description: string;
+  usedWebSearch: boolean;
+}
+
 export interface GameSummary {
   groupsSolved: number;
   mistakesMade: number;
@@ -184,10 +216,14 @@ export interface GameSummary {
   rejectedReplies: number;
   invalidReplies: number;
   alreadyGuessedReplies: number;
+  /** Replies cut off at the output token limit (no mistake charged). */
+  truncatedReplies: number;
   penalties: number;
   playerAttempts: number;
   playerTokens: { input: number; output: number };
   judgeTokens: { input: number; output: number };
+  /** Player's own account of how it solved the puzzle; null if no valid debrief. */
+  howSolved: HowSolved | null;
 }
 
 export interface PromptsInfo {
@@ -217,6 +253,7 @@ export interface GameLog {
   turns: Turn[];
   conversation: ChatMessage[];
   result: { solvedGroupsInOrder: string[]; unsolvedGroups: string[] };
+  debrief: DebriefRecord | null;
   summary: GameSummary;
   error: GameErrorInfo | null;
 }
@@ -265,6 +302,7 @@ export type GameEvent =
     }
   | { type: "penalty"; payload: { turn: number; penalty: Penalty; mistakesMade: number } }
   | { type: "judge_completed"; payload: { turn: number; connectionCorrect: boolean | null; judge: JudgeRecord } }
+  | { type: "debrief_completed"; payload: { debrief: DebriefRecord } }
   | { type: "game_finished"; payload: { status: "won" | "lost"; endedAt: string } }
   | { type: "game_error"; payload: { endedAt: string; error: GameErrorInfo } }
   | { type: "game_cancelled"; payload: { endedAt: string } };

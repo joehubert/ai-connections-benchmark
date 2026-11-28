@@ -27,7 +27,9 @@ function config(over: Partial<GameConfig> = {}): GameConfig {
   };
 }
 
-function scripted(responses: (string | { error: { kind: string; status?: number } })[]): MockAdapter {
+type Scripted = string | { error: { kind: string; status?: number } } | { truncated: true; text: string };
+
+function scripted(responses: Scripted[]): MockAdapter {
   return new MockAdapter({ mode: "scripted", responses } as MockScript);
 }
 
@@ -60,6 +62,8 @@ function states(log: GameLog): PlayerState[] {
   return log.turns.flatMap((t) => t.attempts.map((a) => a.stateSent));
 }
 
+const DEBRIEF = JSON.stringify({ action: "debrief", how_solved: "Brainstormed each tile's meanings. I did not search the web.", used_web_search: false });
+
 const PERFECT = [reply(G.keys, { connection: "Things with keys" }), reply(G.ball, { connection: "___ball" }), reply(G.fly, { connection: "___fly" }), reply(G.fish, { connection: "Fish" })];
 
 describe("runGame", () => {
@@ -69,7 +73,7 @@ describe("runGame", () => {
     expect(log.summary.mistakesMade).toBe(0);
     expect(log.summary.groupsSolved).toBe(4);
     expect(judgeAdapter.calls).toHaveLength(4);
-    expect(player.calls).toHaveLength(4);
+    expect(player.calls).toHaveLength(5); // 4 guesses + debrief
     expect(log.turns.every((t) => t.guess?.connectionCorrect === true)).toBe(true);
     expect(log.result.solvedGroupsInOrder).toEqual(["Things with keys", "___BALL", "___FLY", "Types of fish"]);
     expect(log.result.unsolvedGroups).toEqual([]);
@@ -82,17 +86,18 @@ describe("runGame", () => {
     expect(last.remaining_tiles).toEqual(log.initialBoard.filter((w) => G.fish.includes(w)));
   });
 
-  it("2. loss: ends exactly at maxMistakes with no further calls (maxMistakes = 3)", async () => {
+  it("2. loss: ends exactly at maxMistakes with no further guesses (maxMistakes = 3)", async () => {
     const wrong = [
       reply(["BASS", "PIANO", "FIRE", "FOOT"]),
       reply(["SOLE", "MAP", "BUTTER", "BASKET"]),
       reply(["PIKE", "LOCK", "DRAGON", "SNOW"]),
-      reply(["PERCH", "KEYBOARD", "HORSE", "EYE"]),
     ];
-    const { log, player } = await play(wrong, { maxMistakes: 3 });
+    const { log, player } = await play([...wrong, DEBRIEF], { maxMistakes: 3 });
     expect(log.status).toBe("lost");
     expect(log.summary.mistakesMade).toBe(3);
-    expect(player.calls).toHaveLength(3);
+    expect(player.calls).toHaveLength(4); // 3 guesses + debrief
+    expect(JSON.parse(player.calls[3].messages.at(-1)!.content)).toMatchObject({ game_over: true, result: "lost", request: "debrief" });
+    expect(log.debrief?.status).toBe("ok");
     expect(log.turns.map((t) => t.mistakesAfterTurn)).toEqual([1, 2, 3]);
     expect(states(log)[2].mistakes_remaining).toBe(1);
     expect(states(log)[0].max_mistakes).toBe(3);
@@ -213,8 +218,47 @@ describe("runGame", () => {
   it("6c. penalties can end the game", async () => {
     const { log, player } = await play(["a", "b", "c", "d"], { maxInvalidRetries: 1, maxMistakes: 2 });
     expect(log.status).toBe("lost");
-    expect(player.calls).toHaveLength(4);
+    expect(player.calls).toHaveLength(5); // 4 attempts + debrief
     expect(log.summary.penalties).toBe(2);
+  });
+
+  it("7a. truncated replies cost no mistake or retry, and the player is told why", async () => {
+    const cut = { truncated: true as const, text: "" };
+    const partial = { truncated: true as const, text: reply(G.keys).slice(0, 60) };
+    const { log, player } = await play([cut, partial, ...PERFECT, DEBRIEF]);
+    expect(log.status).toBe("won");
+    const t1 = log.turns[0];
+    expect(t1.attempts.map((a) => a.outcome)).toEqual(["truncated", "truncated", "correct"]);
+    expect(t1.penalty).toBeNull();
+    expect(t1.attempts[2].stateSent.retries_remaining).toBe(2); // no retries used
+    expect(t1.attempts[1].stateSent.last_result).toBe("truncated");
+    expect(t1.attempts[1].stateSent.last_error).toMatch(/output token limit/);
+    expect(log.summary.mistakesMade).toBe(0);
+    expect(log.summary.truncatedReplies).toBe(2);
+    expect(log.summary.invalidReplies).toBe(0);
+    expect(log.summary.rejectedReplies).toBe(2);
+    // An empty reply goes back into history as a non-empty placeholder.
+    const second = player.calls[1].messages;
+    expect(second[1]).toMatchObject({ role: "assistant" });
+    expect(second[1].content.trim()).not.toBe("");
+    expect(GameLogSchema.parse(log)).toBeTruthy();
+  });
+
+  it("7b. a truncated reply that still parses is accepted", async () => {
+    const { log } = await play([{ truncated: true, text: reply(G.keys) }, ...PERFECT.slice(1), DEBRIEF]);
+    expect(log.turns[0].attempts[0].outcome).toBe("correct");
+    expect(log.summary.truncatedReplies).toBe(0);
+  });
+
+  it("7c. three truncated replies in one turn end the game as an error, not a loss", async () => {
+    const cut = { truncated: true as const, text: "" };
+    const { log, player } = await play([reply(G.keys), cut, cut, cut, reply(G.ball)]);
+    expect(player.calls).toHaveLength(4); // no debrief after an error
+    expect(log.status).toBe("error");
+    expect(log.error).toMatchObject({ kind: "output_truncated" });
+    expect(log.error?.message).toMatch(/2000 tokens/);
+    expect(log.summary.mistakesMade).toBe(0);
+    expect(log.summary.truncatedReplies).toBe(3);
   });
 
   it("7. missing confidence or reasoning gives a warning, not a rejection", async () => {
@@ -307,10 +351,10 @@ describe("runGame", () => {
   });
 
   it("10. history mode: Nth request has all earlier messages in order, including rejected replies, never judge output", async () => {
-    const responses = ["garbage reply", reply(G.fish), reply(G.keys), reply(G.ball), reply(G.fly)];
+    const responses = ["garbage reply", reply(G.fish), reply(G.keys), reply(G.ball), reply(G.fly), DEBRIEF];
     const { player, log } = await play(responses);
-    expect(player.calls).toHaveLength(5);
-    player.calls.forEach((req, n) => {
+    expect(player.calls).toHaveLength(6);
+    player.calls.slice(0, 5).forEach((req, n) => {
       expect(req.system).toBe(GUIDE);
       expect(req.messages).toHaveLength(2 * n + 1);
       req.messages.forEach((m, k) => expect(m.role).toBe(k % 2 === 0 ? "user" : "assistant"));
@@ -320,18 +364,67 @@ describe("runGame", () => {
     });
     // The rejected reply is followed by a state explaining it.
     expect(JSON.parse(player.calls[1].messages[2].content).last_result).toBe("invalid");
-    expect(log.conversation).toEqual([...player.calls[4].messages, { role: "assistant", content: responses[4] }]);
+    // The debrief continues the same conversation.
+    expect(player.calls[5].messages).toHaveLength(11);
+    expect(log.conversation).toEqual([...player.calls[5].messages, { role: "assistant", content: DEBRIEF }]);
   });
 
   it("10b. stateless mode: each request has exactly one user message", async () => {
-    const { player, log } = await play(["garbage", ...PERFECT], { conversationMode: "stateless" });
-    expect(player.calls).toHaveLength(5);
+    const { player, log } = await play(["garbage", ...PERFECT, DEBRIEF], { conversationMode: "stateless" });
+    expect(player.calls).toHaveLength(6);
     for (const req of player.calls) {
       expect(req.messages).toHaveLength(1);
       expect(req.messages[0].role).toBe("user");
     }
     expect(log.turns.flatMap((t) => t.attempts).every((a) => a.messagesInRequest === 1)).toBe(true);
     expect(JSON.parse(player.calls[1].messages[0].content).last_result).toBe("invalid");
+    // With no memory, the debrief recaps the player's own scored guesses.
+    const recap = JSON.parse(player.calls[5].messages[0].content).your_guesses;
+    expect(recap).toHaveLength(4);
+    expect(recap[0]).toMatchObject({ connection: "Things with keys", result: "correct" });
+  });
+
+  it("11. debrief: self-reported method lands in the summary", async () => {
+    const used = JSON.stringify({ action: "debrief", how_solved: "I searched the web for today's answers.", used_web_search: true });
+    const { log } = await play([...PERFECT, used]);
+    expect(log.status).toBe("won");
+    expect(log.debrief).toMatchObject({ status: "ok", usedWebSearch: true, warnings: [] });
+    expect(log.summary.howSolved).toEqual({ description: "I searched the web for today's answers.", usedWebSearch: true });
+    expect(GameLogSchema.safeParse(log).success).toBe(true);
+  });
+
+  it("11b. debrief: invalid replies are retried, then give up without changing the result", async () => {
+    const { log, player } = await play([...PERFECT, "not json", '{"action":"debrief","how_solved":"x"}', "still bad"]);
+    expect(player.calls).toHaveLength(7); // 4 guesses + 3 debrief attempts
+    expect(log.status).toBe("won");
+    expect(log.debrief?.status).toBe("invalid");
+    expect(log.debrief?.attempts.map((a) => a.error)).toEqual([
+      expect.stringMatching(/not valid JSON/),
+      expect.stringMatching(/used_web_search/),
+      expect.stringMatching(/not valid JSON/),
+    ]);
+    expect(JSON.parse(player.calls[5].messages.at(-1)!.content).last_error).toMatch(/not valid JSON/);
+    expect(log.summary.howSolved).toBeNull();
+    expect(log.summary.mistakesMade).toBe(0);
+  });
+
+  it("11c. debrief: a provider error is recorded and the game is still won; a vague answer warns", async () => {
+    const { log } = await play([...PERFECT, { error: { kind: "auth", status: 401 } }]);
+    expect(log.status).toBe("won");
+    expect(log.error).toBeNull();
+    expect(log.debrief?.status).toBe("error");
+    expect(log.debrief?.attempts[0].error).toMatch(/Provider error \(auth\)/);
+
+    const vague = JSON.stringify({ action: "debrief", how_solved: "I used careful reasoning.", used_web_search: false });
+    const r = await play([...PERFECT, vague]);
+    expect(r.log.debrief?.status).toBe("ok");
+    expect(r.log.debrief?.warnings[0]).toMatch(/does not say whether the web was searched/);
+  });
+
+  it("11d. no debrief after an error or cancellation", async () => {
+    const { log } = await play([{ error: { kind: "auth", status: 401 } }]);
+    expect(log.debrief).toBeNull();
+    expect(log.summary.howSolved).toBeNull();
   });
 
   it("12. a typesafe profile is rejected as the player", async () => {

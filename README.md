@@ -43,8 +43,8 @@ Go to **Models → Add profile**, or `POST /api/models`:
   "model": "gpt-5",
   "apiKeyEnv": "OPENAI_API_KEY",
   "temperature": 0,
-  "maxOutputTokens": 2000,
-  "timeoutMs": 120000,
+  "maxOutputTokens": 16000,
+  "timeoutMs": 300000,
   "extraParams": { "reasoning_effort": "low" }
 }
 ```
@@ -166,6 +166,7 @@ Always read the JSON before saving. The validator checks the shape and that the 
 - The game ends as soon as all four groups are solved (`won`) or mistakes reach `maxMistakes` (`lost`). The last group must still be submitted and is judged like the others.
 - For each correct guess, the judge receives only the official category and the player's `connection`. The player never sees the verdict.
 - By default (`history` mode) the whole game is one conversation: the system prompt is `prompts/player_guide.md`, and the messages alternate between the state JSON and the player's raw replies. `stateless` mode sends only the current state each time.
+- After a `won` or `lost` game the player gets one debrief message (guide section 11) and replies with `how_solved` (one to three sentences on how it really solved the puzzle, stating whether it searched the web or used any outside source) and `used_web_search` (true/false). This is self-reported and never changes the result. A valid debrief appears as `summary.howSolved` (`{description, usedWebSearch}`) and on the game page. Invalid replies get the usual `maxInvalidRetries` retries; if the debrief still fails, or a provider error hits, `summary.howSolved` is `null` and the game result stands. Games that end in `error` or `cancelled` have no debrief.
 - Provider failures are retried 3 times with backoff (2 s, 4 s, 8 s, honouring `Retry-After`). Auth and invalid-request errors aren't retried. If the player still fails, the game ends with status `error`. If the judge fails, that guess is recorded with `judge.status: "error"` and the game carries on.
 
 ## HTTP API
@@ -216,7 +217,7 @@ curl -s -X POST 'http://127.0.0.1:3000/api/games?wait=true' \
 
 ### Game log
 
-The log (`schemaVersion: 1`) follows section 11 of the requirements. It holds the config, prompt hashes, profile snapshots (never keys), the puzzle, the initial board, every turn with every attempt (the state sent, the raw reply, the parse result, errors, warnings, latency, and tokens), every judge decision with the exact request sent, the full player conversation, the result, the summary, and any error. `GameLogSchema` in [src/engine/schemas.ts](src/engine/schemas.ts) is the Zod schema the tests check the log against.
+The log (`schemaVersion: 1`) follows section 11 of the requirements. It holds the config, prompt hashes, profile snapshots (never keys), the puzzle, the initial board, every turn with every attempt (the state sent, the raw reply, the parse result, errors, warnings, latency, and tokens), every judge decision with the exact request sent, the post-game `debrief` (every request and raw reply), the full player conversation, the result, the summary, and any error. `GameLogSchema` in [src/engine/schemas.ts](src/engine/schemas.ts) is the Zod schema the tests check the log against.
 
 ## Using the engine as a library
 

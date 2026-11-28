@@ -189,3 +189,35 @@ export function parsePlayerReply(text: string, ctx: ParseContext): PlayerParseRe
   }
   return { kind: "valid", parsed: guess, guess, warnings };
 }
+
+export type DebriefParseResult =
+  | { kind: "invalid"; error: string; warnings: string[] }
+  | { kind: "valid"; howSolved: string; usedWebSearch: boolean; warnings: string[] };
+
+const MENTIONS_SEARCH = /\b(web|search|searched|searching|internet|online|look(ed)?[ -]?up|browse|browsing|google)\b/i;
+
+/** Guide section 11: {"action": "debrief", "how_solved": string, "used_web_search": boolean}. */
+export function parseDebriefReply(text: string): DebriefParseResult {
+  const warnings: string[] = [];
+  const extracted = extractJson(text);
+  if (!extracted.ok) {
+    return { kind: "invalid", error: "Your reply is not valid JSON. Reply with a single JSON object and nothing else.", warnings };
+  }
+  const value = extracted.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { kind: "invalid", error: `Your reply must be a single JSON object, not ${typeName(value)}.`, warnings };
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj.action !== "debrief") return { kind: "invalid", error: `"action" must be "debrief".`, warnings };
+  if (typeof obj.how_solved !== "string" || !obj.how_solved.trim()) {
+    return { kind: "invalid", error: `"how_solved" is missing or empty.`, warnings };
+  }
+  if (typeof obj.used_web_search !== "boolean") {
+    return { kind: "invalid", error: `"used_web_search" must be true or false.`, warnings };
+  }
+  const howSolved = obj.how_solved.trim();
+  if (!MENTIONS_SEARCH.test(howSolved)) {
+    warnings.push(`"how_solved" does not say whether the web was searched; rely on "used_web_search".`);
+  }
+  return { kind: "valid", howSolved, usedWebSearch: obj.used_web_search, warnings };
+}

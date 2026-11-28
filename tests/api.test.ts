@@ -69,7 +69,7 @@ describe("models API", () => {
   it("stores keys encrypted and never returns them", async () => {
     const r = await call(models.POST(req("/api/models", "POST", { name: "OpenAI test", provider: "openai", model: "gpt-x", apiKey: SECRET, temperature: 0 })));
     expect(r.status).toBe(201);
-    expect(r.body).toMatchObject({ apiKeySet: true, apiKeyHint: "••••WXYZ", maxOutputTokens: 2000, timeoutMs: 120000 });
+    expect(r.body).toMatchObject({ apiKeySet: true, apiKeyHint: "••••WXYZ", maxOutputTokens: 16000, timeoutMs: 300000 });
     expect(JSON.stringify(r.body)).not.toContain(SECRET);
     const row = getDb().select().from(schema.modelProfiles).all().find((x) => x.name === "OpenAI test")!;
     expect(row.apiKeyEncrypted).toMatch(/^v1:/);
@@ -239,6 +239,7 @@ describe("games API", () => {
     expect(parsed.success).toBe(true);
     expect(r.body).toMatchObject({ status: "won", config: { seed: 42, maxMistakes: 10, maxInvalidRetries: 2, conversationMode: "history" } });
     expect(r.body.summary).toMatchObject({ groupsSolved: 4, connectionsCorrect: 4, mistakesMade: 0 });
+    expect(r.body.summary.howSolved).toMatchObject({ usedWebSearch: false, description: expect.stringMatching(/did not search the web/) });
     expect(r.body.playerModel.name).toBe("Mock solver");
     expect(r.body.playerModel.extraParams.script.puzzle).toBeUndefined(); // injected puzzle never reaches the snapshot
 

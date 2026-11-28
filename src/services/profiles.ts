@@ -15,8 +15,9 @@ import { ApiError, notFound } from "./errors";
 
 type Row = typeof schema.modelProfiles.$inferSelect;
 
-export const DEFAULT_MAX_OUTPUT_TOKENS = 2000;
-export const DEFAULT_TIMEOUT_MS = 120000;
+// Reasoning models spend thinking tokens against this limit, so it must leave room for the answer.
+export const DEFAULT_MAX_OUTPUT_TOKENS = 16000;
+export const DEFAULT_TIMEOUT_MS = 300000;
 
 export interface PublicProfile {
   id: string;

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Badge, colorClass, ErrorBox, fmtDate, fmtDuration, StatusBadge } from "@/components/ui";
-import type { Attempt, GameErrorInfo, GameSummary, Turn } from "@/engine/types";
+import type { Attempt, DebriefRecord, GameErrorInfo, GameSummary, Turn } from "@/engine/types";
 
 interface View {
   id: string;
@@ -23,6 +23,7 @@ interface View {
   mistakesMade: number;
   turns: Turn[];
   summary: GameSummary;
+  debrief: DebriefRecord | null;
   answers: { category: string; color: string | null; words: string[] }[] | null;
   error: GameErrorInfo | null;
   lastSeq: number;
@@ -37,6 +38,7 @@ const RESULT_BADGE: Record<string, [string, string]> = {
   penalty: ["penalty", "bg-red-200 text-red-900"],
   invalid: ["invalid", "bg-gray-200 text-gray-700"],
   already_guessed: ["already guessed", "bg-gray-200 text-gray-700"],
+  truncated: ["cut off (token limit)", "bg-orange-100 text-orange-800"],
 };
 
 function ResultBadge({ result }: { result: string }) {
@@ -87,7 +89,7 @@ function AttemptDetails({ a }: { a: Attempt }) {
 
 function TurnCard({ turn }: { turn: Turn }) {
   const g = turn.guess;
-  const rejected = turn.attempts.filter((a) => a.outcome === "invalid" || a.outcome === "already_guessed").length;
+  const rejected = turn.attempts.filter((a) => a.outcome === "invalid" || a.outcome === "already_guessed" || a.outcome === "truncated").length;
   return (
     <div className="card space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -158,6 +160,7 @@ function SummaryGrid({ s }: { s: GameSummary }) {
     ["Judge errors", s.judgeErrors],
     ["Invalid replies", s.invalidReplies],
     ["Already guessed", s.alreadyGuessedReplies],
+    ["Cut off (token limit)", s.truncatedReplies ?? 0],
     ["Penalties", s.penalties],
     ["Player attempts", s.playerAttempts],
     ["Player tokens", `${s.playerTokens.input} / ${s.playerTokens.output}`],
@@ -171,6 +174,54 @@ function SummaryGrid({ s }: { s: GameSummary }) {
           <div className="font-semibold">{v}</div>
         </div>
       ))}
+    </div>
+  );
+}
+
+const DEBRIEF_FAILED: Record<string, string> = {
+  invalid: "The player's debrief replies could not be used.",
+  error: "The debrief request failed with a provider error.",
+  cancelled: "The game was cancelled before the debrief finished.",
+};
+
+function HowSolvedCard({ s, debrief }: { s: GameSummary; debrief: DebriefRecord | null }) {
+  const h = s.howSolved;
+  return (
+    <div className="space-y-2 rounded border border-gray-200 bg-white px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs text-gray-500">How it solved the puzzle (self-reported)</span>
+        {h &&
+          (h.usedWebSearch ? (
+            <Badge className="bg-red-100 text-red-800">used web search</Badge>
+          ) : (
+            <Badge className="bg-emerald-100 text-emerald-800">no web search</Badge>
+          ))}
+      </div>
+      {h ? (
+        <div className="text-sm">{h.description}</div>
+      ) : (
+        <div className="text-sm text-gray-500">
+          {debrief ? DEBRIEF_FAILED[debrief.status] ?? "No debrief." : "No debrief was recorded for this game."}
+        </div>
+      )}
+      {debrief?.warnings.map((w) => (
+        <div key={w} className="text-xs text-yellow-800">Warning: {w}</div>
+      ))}
+      {debrief && debrief.attempts.length > 0 && (
+        <details className="text-xs">
+          <summary className="cursor-pointer select-none text-gray-600">
+            Debrief replies ({debrief.attempts.length})
+          </summary>
+          <div className="mt-2 space-y-2">
+            {debrief.attempts.map((a) => (
+              <div key={a.attempt}>
+                <div className="font-semibold text-gray-600">Attempt {a.attempt}{a.error && <span className="ml-2 font-normal text-red-700">{a.error}</span>}</div>
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2">{a.rawResponse ?? "—"}</pre>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
     </div>
   );
 }
@@ -304,6 +355,7 @@ export default function GameView() {
             );
           })}
           <h2 className="pt-2 font-semibold">Summary</h2>
+          <HowSolvedCard s={v.summary} debrief={v.debrief} />
           <SummaryGrid s={v.summary} />
         </div>
       )}

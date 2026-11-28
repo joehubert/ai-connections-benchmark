@@ -8,7 +8,7 @@ import type { AdapterOptions } from "./http";
 const GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
 interface GenerateContentResponse {
-  candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+  candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
 }
 
@@ -61,6 +61,7 @@ export class GoogleChatAdapter implements ChatAdapter {
       },
       latencyMs: res.latencyMs,
       raw: data,
+      truncated: data.candidates?.[0]?.finishReason === "MAX_TOKENS",
     };
   }
 }

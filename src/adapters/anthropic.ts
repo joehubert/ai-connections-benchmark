@@ -59,6 +59,7 @@ export class AnthropicChatAdapter implements ChatAdapter {
       usage: { inputTokens: msg.usage?.input_tokens, outputTokens: msg.usage?.output_tokens },
       latencyMs: Math.round(performance.now() - started),
       raw: msg,
+      truncated: msg.stop_reason === "max_tokens",
     };
   }
 }
