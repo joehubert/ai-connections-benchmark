@@ -6,6 +6,7 @@ import { isAbortError, JudgeParseError, ProviderError } from "./ports";
 import type { ChatAdapter, ChatResponse, JudgeAdapter, JudgeResult } from "./ports";
 import { buildPlayerState, sha256, stateMessage } from "./prompts";
 import { normalizeWord } from "./puzzle";
+import { isJudgeOnly } from "./providers";
 import { randomSeed, seededShuffle } from "./shuffle";
 import { levelToColor } from "./types";
 import type {
@@ -88,7 +89,9 @@ export function validateGameConfig(config: GameConfig): void {
   if (config.conversationMode !== "history" && config.conversationMode !== "stateless") {
     throw new Error('conversationMode must be "history" or "stateless"');
   }
-  if (config.playerProfile.provider === "typesafe") throw new Error("A typesafe (Jev) profile can only be used as the judge");
+  if (isJudgeOnly(config.playerProfile.provider)) {
+    throw new Error(`A ${config.playerProfile.provider} (decision model) profile can only be used as the judge`);
+  }
   if (config.puzzle.groups.length !== 4 || config.puzzle.groups.some((g) => g.words.length !== 4)) {
     throw new Error("Puzzle must have 4 groups of 4 words");
   }

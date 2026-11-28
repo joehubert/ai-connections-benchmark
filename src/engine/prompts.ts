@@ -43,7 +43,7 @@ export function chatJudgeUserMessage(officialCategory: string, proposedConnectio
   return JSON.stringify({ official_category: officialCategory, proposed_connection: proposedConnection });
 }
 
-/** Section 7.3: the plain-text state sent to Jev. */
-export function jevState(officialCategory: string, proposedConnection: string): string {
+/** Section 7.3: the plain-text evidence/state sent to a decision model (one field per line). */
+export function decisionEvidence(officialCategory: string, proposedConnection: string): string {
   return `Official category: ${officialCategory}\nProposed connection: ${proposedConnection}`;
 }

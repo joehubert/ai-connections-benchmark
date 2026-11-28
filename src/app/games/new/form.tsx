@@ -1,5 +1,6 @@
 "use client";
 
+import { isJudgeOnly } from "@/engine/providers";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api, ErrorBox } from "@/components/ui";
@@ -47,7 +48,7 @@ export default function NewGameForm({ defaults, fromGameId, initialPuzzleId }: {
         ]);
         setProfiles(m.models);
         setPuzzles(p.puzzles);
-        const solver = m.models.find((x) => x.name === "Mock solver") ?? m.models.find((x) => x.provider !== "typesafe");
+        const solver = m.models.find((x) => x.name === "Mock solver") ?? m.models.find((x) => !isJudgeOnly(x.provider));
         const judge = m.models.find((x) => x.name === "Mock judge") ?? m.models[0];
         let pid = initialPuzzleId ?? p.puzzles[0]?.id ?? "";
         let player = solver?.id ?? "";
@@ -109,7 +110,7 @@ export default function NewGameForm({ defaults, fromGameId, initialPuzzleId }: {
     }
   }
 
-  const players = profiles.filter((p) => p.provider !== "typesafe");
+  const players = profiles.filter((p) => !isJudgeOnly(p.provider));
   const label = (p: Profile) => `${p.name} (${p.provider}: ${p.model})`;
 
   return (
@@ -147,7 +148,7 @@ export default function NewGameForm({ defaults, fromGameId, initialPuzzleId }: {
           </select>
         </div>
         <div>
-          <label className="label" htmlFor="g-judge">Judge (any, including Jev)</label>
+          <label className="label" htmlFor="g-judge">Judge (any, including decision models)</label>
           <select id="g-judge" className="input" value={judgeId} onChange={(e) => setJudgeId(e.target.value)}>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>{label(p)}</option>

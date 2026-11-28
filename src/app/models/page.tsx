@@ -2,6 +2,10 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { api, Badge, ErrorBox } from "@/components/ui";
+import { DECISION_SPEC_KEY } from "@/adapters/decision/spec";
+import { DECISION_SPECS } from "@/adapters/decision/presets";
+import { PROVIDER_LIST, PROVIDER_META, isJudgeOnly } from "@/engine/providers";
+import type { Provider } from "@/engine/types";
 
 interface Profile {
   id: string;
@@ -25,24 +29,6 @@ interface TestResult {
   error: { kind: string; message: string; status: number | null } | null;
 }
 
-const PROVIDERS = [
-  ["openai", "OpenAI"],
-  ["anthropic", "Anthropic"],
-  ["google", "Google Gemini"],
-  ["openai_compatible", "OpenAI-compatible (Ollama, vLLM, LM Studio, …)"],
-  ["typesafe", "TypeSafe Jev (judge only)"],
-  ["mock", "Mock (no network)"],
-] as const;
-
-const MODEL_HINTS: Record<string, string> = {
-  openai: "e.g. gpt-5",
-  anthropic: "e.g. claude-opus-5-5 (leave temperature empty)",
-  google: "e.g. gemini-2.5-pro",
-  openai_compatible: "e.g. llama3.1:8b",
-  typesafe: "jev-latest",
-  mock: "mock",
-};
-
 interface FormState {
   id: string | null;
   name: string;
@@ -56,6 +42,7 @@ interface FormState {
   maxOutputTokens: string;
   timeoutMs: string;
   extraParams: string;
+  decisionSpec: string;
   keySet: boolean;
   keyHint: string | null;
 }
@@ -73,11 +60,13 @@ const EMPTY: FormState = {
   maxOutputTokens: "2000",
   timeoutMs: "120000",
   extraParams: "{}",
+  decisionSpec: "",
   keySet: false,
   keyHint: null,
 };
 
 function toForm(p: Profile): FormState {
+  const { [DECISION_SPEC_KEY]: spec, ...rest } = p.extraParams;
   return {
     id: p.id,
     name: p.name,
@@ -90,7 +79,8 @@ function toForm(p: Profile): FormState {
     temperature: p.temperature === null ? "" : String(p.temperature),
     maxOutputTokens: String(p.maxOutputTokens),
     timeoutMs: String(p.timeoutMs),
-    extraParams: JSON.stringify(p.extraParams, null, 2),
+    extraParams: JSON.stringify(rest, null, 2),
+    decisionSpec: spec === undefined ? "" : JSON.stringify(spec, null, 2),
     keySet: p.apiKeySet,
     keyHint: p.apiKeyHint,
   };
@@ -135,6 +125,14 @@ export default function ModelsPage() {
       setFormError("Extra params must be valid JSON.");
       return;
     }
+    if (form.provider === "decision_custom") {
+      try {
+        extraParams = { ...(extraParams as Record<string, unknown>), [DECISION_SPEC_KEY]: JSON.parse(form.decisionSpec) };
+      } catch {
+        setFormError("Decision spec must be valid JSON.");
+        return;
+      }
+    }
     const body: Record<string, unknown> = {
       name: form.name,
       provider: form.provider,
@@ -178,7 +176,8 @@ export default function ModelsPage() {
     }
   }
 
-  const isJev = form?.provider === "typesafe";
+  const meta = form ? PROVIDER_META[form.provider as Provider] : null;
+  const judgeOnly = meta?.judgeOnly ?? false;
 
   return (
     <div className="space-y-4">
@@ -212,22 +211,22 @@ export default function ModelsPage() {
             <div>
               <label className="label" htmlFor="f-provider">Provider</label>
               <select id="f-provider" className="input" value={form.provider} onChange={(e) => set("provider", e.target.value)}>
-                {PROVIDERS.map(([v, l]) => (
-                  <option key={v} value={v}>{l}</option>
+                {PROVIDER_LIST.map((p) => (
+                  <option key={p.id} value={p.id}>{p.label}</option>
                 ))}
               </select>
             </div>
             <div>
               <label className="label" htmlFor="f-model">Model</label>
-              <input id="f-model" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other" className="input" placeholder={MODEL_HINTS[form.provider]} value={form.model} onChange={(e) => set("model", e.target.value)} />
+              <input id="f-model" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other" className="input" placeholder={meta?.modelHint} value={form.model} onChange={(e) => set("model", e.target.value)} />
             </div>
-            {form.provider === "openai_compatible" || isJev ? (
+            {meta?.baseUrlPrimary ? (
               <div>
                 <label className="label" htmlFor="f-base">Base URL{form.provider === "openai_compatible" ? " (required)" : ""}</label>
                 <input
                   id="f-base" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other"
                   className="input"
-                  placeholder={isJev ? "https://api.typesafe.ai" : "http://localhost:11434/v1"}
+                  placeholder={meta?.defaultBaseUrl ?? "http://localhost:11434/v1"}
                   value={form.baseUrl}
                   onChange={(e) => set("baseUrl", e.target.value)}
                 />
@@ -264,14 +263,14 @@ export default function ModelsPage() {
                   <input
                     id="f-env" autoComplete="off" data-1p-ignore data-lpignore="true" data-form-type="other"
                     className="input"
-                    placeholder={isJev ? "TYPESAFE_API_KEY" : "e.g. OPENAI_API_KEY"}
+                    placeholder={meta?.keyEnvHint}
                     value={form.apiKeyEnv}
                     onChange={(e) => set("apiKeyEnv", e.target.value)}
                   />
                 </div>
               </>
             )}
-            {!isJev && (
+            {!judgeOnly && (
               <>
                 <div>
                   <label className="label" htmlFor="f-temp">Temperature (blank = don&apos;t send)</label>
@@ -287,13 +286,34 @@ export default function ModelsPage() {
               <label className="label" htmlFor="f-timeout">Timeout (ms)</label>
               <input id="f-timeout" className="input" inputMode="numeric" value={form.timeoutMs} onChange={(e) => set("timeoutMs", e.target.value)} />
             </div>
-            {form.provider !== "openai_compatible" && !isJev && (
+            {!meta?.baseUrlPrimary && (
               <div>
                 <label className="label" htmlFor="f-base2">Base URL override (optional)</label>
                 <input id="f-base2" className="input" value={form.baseUrl} onChange={(e) => set("baseUrl", e.target.value)} />
               </div>
             )}
           </div>
+          {form.provider === "decision_custom" && (
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="label" htmlFor="f-spec">Decision API spec (JSON: url, auth, body template, response paths)</label>
+                <select
+                  className="input w-auto text-xs"
+                  value=""
+                  onChange={(e) => {
+                    const spec = DECISION_SPECS[e.target.value as Provider];
+                    if (spec) set("decisionSpec", JSON.stringify(spec, null, 2));
+                  }}
+                >
+                  <option value="">Start from preset…</option>
+                  {PROVIDER_LIST.filter((p) => p.judgeOnly && p.id !== "decision_custom").map((p) => (
+                    <option key={p.id} value={p.id}>{p.label}</option>
+                  ))}
+                </select>
+              </div>
+              <textarea id="f-spec" className="input font-mono" rows={14} value={form.decisionSpec} onChange={(e) => set("decisionSpec", e.target.value)} />
+            </div>
+          )}
           <div>
             <label className="label" htmlFor="f-extra">
               Extra params (JSON merged into the request body{form.provider === "mock" ? '; mock script goes in "script"' : ""})
@@ -328,7 +348,7 @@ export default function ModelsPage() {
                   <td className="font-medium">{p.name}</td>
                   <td>
                     {p.provider}
-                    {p.provider === "typesafe" && <Badge className="ml-1 bg-gray-100 text-gray-600">judge only</Badge>}
+                    {isJudgeOnly(p.provider) && <Badge className="ml-1 bg-gray-100 text-gray-600">judge only</Badge>}
                   </td>
                   <td className="font-mono text-xs">
                     {p.model}
@@ -338,7 +358,7 @@ export default function ModelsPage() {
                     {p.apiKeySet ? `key set (${p.apiKeyHint})` : p.apiKeyEnv ? `env: ${p.apiKeyEnv}` : "—"}
                   </td>
                   <td className="text-xs text-gray-600">
-                    {p.provider !== "typesafe" && <>temp {p.temperature ?? "—"} · max {p.maxOutputTokens} · </>}
+                    {!isJudgeOnly(p.provider) && <>temp {p.temperature ?? "—"} · max {p.maxOutputTokens} · </>}
                     timeout {p.timeoutMs / 1000}s
                   </td>
                   <td className="space-y-1 text-right">

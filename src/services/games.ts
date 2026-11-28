@@ -6,6 +6,7 @@ import { getDb, schema } from "@/db";
 import { runGame, validateGameConfig } from "@/engine/game";
 import { assembleLog } from "@/engine/log";
 import { normalizeWord } from "@/engine/puzzle";
+import { isJudgeOnly } from "@/engine/providers";
 import { GameConfigInputSchema, GameSummarySchema, ProfileSnapshotSchema, PuzzleSchema } from "@/engine/schemas";
 import { randomSeed, seededShuffle } from "@/engine/shuffle";
 import { FINISHED_STATUSES, levelToColor } from "@/engine/types";
@@ -78,8 +79,8 @@ export function startGame(body: unknown): StartedGame {
 
   const playerRow = getProfileRow(input.playerProfileId);
   const judgeRow = getProfileRow(input.judgeProfileId);
-  if (playerRow.provider === "typesafe") {
-    throw new ApiError(400, "invalid_player", "A typesafe (Jev) profile can only be used as the judge, not as playerProfileId");
+  if (isJudgeOnly(playerRow.provider)) {
+    throw new ApiError(400, "invalid_player", `A ${playerRow.provider} (decision model) profile can only be used as the judge, not as playerProfileId`);
   }
   const puzzle = input.puzzleId ? getPuzzle(input.puzzleId) : storeInlinePuzzle(input.puzzle);
 

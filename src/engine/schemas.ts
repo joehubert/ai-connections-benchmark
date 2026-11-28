@@ -116,23 +116,7 @@ export const ChatJudgeReplySchema = z.looseObject({
   rationale: z.string(),
 });
 
-export const JevResponseSchema = z.looseObject({
-  model: z.string().optional(),
-  answers: z.looseObject({
-    verdict: z.looseObject({
-      type: z.string().optional(),
-      choice: z.enum(["yes", "no"]),
-      confidence: z.number().nullable().optional(),
-      probabilities: z.record(z.string(), z.number()).nullable().optional(),
-    }),
-  }),
-  usage: z
-    .looseObject({ input_tokens: z.number().optional(), output_tokens: z.number().optional() })
-    .nullable()
-    .optional(),
-});
-
-export const JevQuestionFileSchema = z.object({
+export const DecisionQuestionFileSchema = z.object({
   questionId: z.string().min(1),
   type: z.string().min(1),
   instructions: z.string().min(1),

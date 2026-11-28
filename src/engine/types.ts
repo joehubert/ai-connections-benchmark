@@ -21,13 +21,25 @@ export interface Puzzle {
   groups: PuzzleGroup[];
 }
 
-export type Provider = "openai" | "anthropic" | "google" | "openai_compatible" | "typesafe" | "mock";
+export type Provider =
+  | "openai"
+  | "anthropic"
+  | "google"
+  | "openai_compatible"
+  | "typesafe"
+  | "google_decision"
+  | "openai_decision"
+  | "decision_custom"
+  | "mock";
 export const PROVIDERS: readonly Provider[] = [
   "openai",
   "anthropic",
   "google",
   "openai_compatible",
   "typesafe",
+  "google_decision",
+  "openai_decision",
+  "decision_custom",
   "mock",
 ];
 

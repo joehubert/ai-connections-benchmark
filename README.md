@@ -56,12 +56,47 @@ Go to **Models → Add profile**, or `POST /api/models`:
 | `google` | Gemini `generateContent` REST endpoint (`x-goog-api-key`) | `system` goes in as `systemInstruction`. |
 | `openai_compatible` | Chat Completions at `baseUrl` (Ollama, vLLM, LM Studio, hosted compatible APIs) | `baseUrl` required (e.g. `http://localhost:11434/v1`). Key optional. Sends `max_tokens`. |
 | `typesafe` | Jev, `POST {baseUrl}/v1/systemone` | **Judge only.** `model` defaults to `jev-latest`, `baseUrl` to `https://api.typesafe.ai`. Temperature and max tokens are ignored. |
+| `google_decision` | Gemini Decision, `POST {baseUrl}/decisions` (`x-goog-api-key`) | **Judge only.** `model` defaults to `gemini-decision-1`, `baseUrl` to `https://generativelanguage.googleapis.com/v1beta`. |
+| `openai_decision` | OpenAI Decisions, `POST {baseUrl}/decisions` (Bearer) | **Judge only.** `model` defaults to `gpt-6-luna`, `baseUrl` to `https://api.openai.com/v1`. |
+| `decision_custom` | Any decision-style API, described by a JSON spec | **Judge only.** See "Decision models" below. |
 | `mock` | No network | For tests and demos (below). |
+
+### Decision models
+
+Jev, Gemini Decision and OpenAI Decisions are not chat models: they take shared evidence plus a typed question and return probabilities. They are all judged through one generic adapter (`src/adapters/decision/`), driven by a declarative JSON spec per provider. The question itself (instructions plus `yes`/`no` criteria) lives in `prompts/judge_decision.json` and is shared by every decision provider; each spec reshapes it (for example OpenAI's `choices` array) for its API.
+
+To add another provider with no code, create a `decision_custom` profile. Its spec goes in `extraParams.decisionSpec` (the Models page has a JSON editor with a "Start from preset" menu):
+
+```json
+{
+  "url": "{baseUrl}/v1/systemone",
+  "auth": { "header": "Authorization", "prefix": "Bearer " },
+  "body": {
+    "model": "$model",
+    "state": "$evidence",
+    "questions": { "$questionId": { "type": "choice", "instructions": "$instructions", "criteria": "$criteria" } }
+  },
+  "response": {
+    "choice": "answers.{questionId}.choice",
+    "confidence": "answers.{questionId}.confidence",
+    "probabilities": "answers.{questionId}.probabilities",
+    "probabilitiesFormat": "record",
+    "model": "model",
+    "inputTokens": "usage.input_tokens",
+    "outputTokens": "usage.output_tokens"
+  }
+}
+```
+
+- In `url`, `{baseUrl}` and `{model}` are interpolated. A body string that is exactly `$model`, `$evidence`, `$questionId`, `$instructions`, `$criteria` (a `{value: description}` map) or `$choices` (a `[{value, description}]` array) is replaced by that value; `$questionId` also works as a key.
+- Response paths use dots, `{questionId}`, and array selectors such as `answers[name={questionId}].choice`. `choice` must resolve to `yes` or `no`. `probabilitiesFormat` is `record` or `valueProbabilityArray`. An optional `answer` path lets a `type: "refusal"` answer be reported clearly.
+- Other `extraParams` are still deep-merged into the request body; `decisionSpec` itself is not sent.
+- The presets live in `src/adapters/decision/presets.ts` and are the best examples.
 
 - Supply either `apiKey` (stored encrypted; needs `APP_ENCRYPTION_KEY`) or `apiKeyEnv` (the name of an environment variable). API responses never include keys, only `apiKeySet` and a hint showing the last 4 characters.
 - `temperature: null` (or omitted) means the field isn't sent.
 - `extraParams` is deep-merged into the provider request body, for provider-specific options like reasoning effort or thinking settings.
-- Use **Test** (`POST /api/models/:id/test`) to check a profile. Chat models get "Reply with the word OK."; Jev gets a one-question request.
+- Use **Test** (`POST /api/models/:id/test`) to check a profile. Chat models get "Reply with the word OK."; decision models (Jev, Gemini, OpenAI, custom) get a one-question request.
 - Any chat profile can be a player or a judge. Deleting a profile doesn't affect past games, which keep snapshots.
 - For reasoning models, only the final text becomes the reply. Separate reasoning content (OpenAI-compatible `reasoning_content`, Anthropic thinking blocks, Gemini thought parts) is kept in the attempt's `raw` field.
 
@@ -204,12 +239,12 @@ const log = await runGame(config, {
 
 ```
 src/engine/     game logic: types, Zod schemas, puzzle validation, shuffle, parsing, evaluation, prompts, log assembly, runGame
-src/adapters/   openai (+ openai_compatible), anthropic, google, mock, chat-judge, typesafe (Jev, self-contained), shared http helpers
+src/adapters/   openai (+ openai_compatible), anthropic, google, mock, chat-judge, decision/ (generic decision-model judge: spec, presets, template helpers), shared http helpers
 src/db/         Drizzle schema, connection (migrate, mark interrupted, seed)
 src/services/   profiles (encryption, connection test), puzzles, games (background runs, events, views), HTTP helpers
 src/app/        pages and /api route handlers
 drizzle/        SQL migrations (generate new ones with `npm run db:generate`)
-prompts/        player_guide.md (unchanged), judge_system.md, judge_jev.json
+prompts/        player_guide.md (unchanged), judge_system.md, judge_decision.json
 tests/          Vitest suites
 ```
 
@@ -247,8 +282,8 @@ Points where the requirements left a choice open, or seemed to conflict, and wha
 14. **Anthropic and temperature.** The SDK sends API version `2026-10-21`, which rejects sampling parameters. Temperature is still sent when a profile sets it, as 8.1 requires, so leave it empty for Anthropic profiles. The connection test will show the 400 if you don't.
 15. **Key redaction.** Provider error messages and test replies are scrubbed of the profile's key and anything key-shaped before they're stored or returned.
 16. **Jev connection test.** Section 5.2 calls this a "Noul request", which was read as Jev's typed-question API. The test sends state `"Hello there"` with one `choice` question (`instructions: "The text is a greeting"`, criteria `yes` / `no`).
-17. **Jev question id.** If `judge_jev.json`'s `questionId` is edited, the request uses that id, and the answer is read from `answers.<questionId>`.
-18. **Typesafe defaults are stored.** On save, a `typesafe` profile gets `model: jev-latest` and `baseUrl: https://api.typesafe.ai` filled in, so logs record the actual values. Its `temperature` is stored as null.
+17. **Jev question id.** If `judge_decision.json`'s `questionId` is edited, the request uses that id, and the answer is read from `answers.<questionId>`.
+18. **Decision defaults are stored.** On save, a decision profile (`typesafe`, `google_decision`, `openai_decision`) gets its default `model` and `baseUrl` filled in, so logs record the actual values. Its `temperature` is stored as null.
 19. **Mock solver puzzle.** The seeded "Mock solver" has no puzzle in its script. The game service gives it the game's puzzle (not recorded in the snapshot), so it can solve any puzzle. Mock profiles also accept `delayMs`.
 20. **Inline puzzles** are stored before the game starts. If a stored puzzle has the same id and identical content, it is reused. A different puzzle under an existing id returns 409.
 21. **Puzzle upload status.** `POST /api/puzzles` returns 201 if at least one puzzle was stored, and 400 if all failed. Per-puzzle results are in the body either way. A duplicate id is a per-puzzle error.

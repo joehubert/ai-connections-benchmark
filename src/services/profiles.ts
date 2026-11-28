@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { createAdapter } from "@/adapters";
-import { TypeSafeJudge, JEV_DEFAULT_BASE_URL, JEV_DEFAULT_MODEL } from "@/adapters/typesafe";
-import { readPromptFile } from "@/adapters/prompt-files";
+import { createAdapter, createJudgeAdapter } from "@/adapters";
+import type { DecisionJudge } from "@/adapters/decision/judge";
+import { DECISION_SPEC_KEY, DecisionSpecSchema } from "@/adapters/decision/spec";
+import { PROVIDER_META } from "@/engine/providers";
 import { getDb, schema } from "@/db";
 import { ProviderError } from "@/engine/ports";
 import { ModelProfileCreateSchema, ModelProfileUpdateSchema } from "@/engine/schemas";
@@ -16,7 +17,6 @@ type Row = typeof schema.modelProfiles.$inferSelect;
 
 export const DEFAULT_MAX_OUTPUT_TOKENS = 2000;
 export const DEFAULT_TIMEOUT_MS = 120000;
-const KEYED_PROVIDERS: Provider[] = ["openai", "anthropic", "google", "typesafe"];
 
 export interface PublicProfile {
   id: string;
@@ -109,17 +109,25 @@ function normalise(v: Partial<Normalised> & { name: string; provider: Provider }
   const provider = v.provider;
   let model = v.model?.trim() ?? "";
   let baseUrl = v.baseUrl?.trim() || null;
-  if (provider === "typesafe") {
-    model ||= JEV_DEFAULT_MODEL;
-    baseUrl ||= JEV_DEFAULT_BASE_URL;
+  const meta = PROVIDER_META[provider];
+  if (meta.judgeOnly) baseUrl ||= meta.defaultBaseUrl ?? null;
+  model ||= meta.defaultModel ?? "";
+  if (provider === "decision_custom") {
+    const parsed = DecisionSpecSchema.safeParse(v.extraParams?.[DECISION_SPEC_KEY]);
+    if (!parsed.success) {
+      throw new ApiError(
+        400,
+        "validation_error",
+        `A decision_custom profile needs a valid extraParams.${DECISION_SPEC_KEY}: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+      );
+    }
   }
-  if (provider === "mock") model ||= "mock";
   if (!model) throw new ApiError(400, "validation_error", "model is required");
   if (provider === "openai_compatible" && !baseUrl) {
     throw new ApiError(400, "validation_error", "baseUrl is required for openai_compatible profiles");
   }
   const apiKeyEnv = v.apiKeyEnv?.trim() || null;
-  if (KEYED_PROVIDERS.includes(provider) && !hasStoredKey && !apiKeyEnv) {
+  if (meta.keyed && !hasStoredKey && !apiKeyEnv) {
     throw new ApiError(400, "validation_error", `A ${provider} profile needs an apiKey or apiKeyEnv`);
   }
   return {
@@ -128,8 +136,8 @@ function normalise(v: Partial<Normalised> & { name: string; provider: Provider }
     model,
     baseUrl,
     apiKeyEnv,
-    // typesafe ignores temperature / maxOutputTokens (5.3)
-    temperature: provider === "typesafe" ? null : (v.temperature ?? null),
+    // decision models ignore temperature / maxOutputTokens (5.3)
+    temperature: meta.judgeOnly ? null : (v.temperature ?? null),
     maxOutputTokens: v.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     timeoutMs: v.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     extraParams: v.extraParams ?? {},
@@ -243,15 +251,16 @@ export async function testProfile(id: string): Promise<TestResult> {
   let profile: ResolvedModelProfile | null = null;
   try {
     profile = resolveProfile(row);
-    if (KEYED_PROVIDERS.includes(profile.provider) && !profile.apiKey) {
+    if (PROVIDER_META[profile.provider].keyed && !profile.apiKey) {
       throw new ProviderError(
         "auth",
         row.apiKeyEnv ? `Environment variable ${row.apiKeyEnv} is not set` : "No API key configured for this profile",
       );
     }
     let reply: string;
-    if (profile.provider === "typesafe") {
-      const r = await new TypeSafeJudge(profile, readPromptFile("judge_jev.json")).testConnection();
+    if (PROVIDER_META[profile.provider].judgeOnly) {
+      const judge = createJudgeAdapter(profile) as DecisionJudge;
+      const r = await judge.testConnection();
       reply = r.text;
     } else {
       const r = await createAdapter(profile).complete({

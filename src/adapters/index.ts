@@ -7,9 +7,10 @@ import type { AdapterOptions } from "./http";
 import { createMockAdapter } from "./mock";
 import { OpenAIChatAdapter } from "./openai";
 import { readPromptFile } from "./prompt-files";
-import { TypeSafeJudge } from "./typesafe";
+import { DecisionJudge } from "./decision/judge";
+import { PROVIDER_META } from "@/engine/providers";
 
-export { ChatJudge, TypeSafeJudge };
+export { ChatJudge, DecisionJudge };
 
 export function createAdapter(profile: ResolvedModelProfile, opts: AdapterOptions = {}): ChatAdapter {
   switch (profile.provider) {
@@ -23,20 +24,23 @@ export function createAdapter(profile: ResolvedModelProfile, opts: AdapterOption
     case "mock":
       return createMockAdapter(profile);
     case "typesafe":
-      throw new Error("typesafe (Jev) profiles are judge-only and have no chat adapter");
+    case "google_decision":
+    case "openai_decision":
+    case "decision_custom":
+      throw new Error(`${profile.provider} (decision model) profiles are judge-only and have no chat adapter`);
   }
 }
 
 export interface JudgeAdapterOptions extends AdapterOptions {
   /** Override prompts/judge_system.md (tests). */
   judgeSystemPrompt?: string;
-  /** Override prompts/judge_jev.json text (tests). */
-  jevQuestionText?: string;
+  /** Override prompts/judge_decision.json text (tests). */
+  decisionQuestionText?: string;
 }
 
 export function createJudgeAdapter(profile: ResolvedModelProfile, opts: JudgeAdapterOptions = {}): JudgeAdapter {
-  if (profile.provider === "typesafe") {
-    return new TypeSafeJudge(profile, opts.jevQuestionText ?? readPromptFile("judge_jev.json"), opts);
+  if (PROVIDER_META[profile.provider].judgeOnly) {
+    return new DecisionJudge(profile, opts.decisionQuestionText ?? readPromptFile("judge_decision.json"), opts);
   }
   return new ChatJudge(createAdapter(profile, opts), opts.judgeSystemPrompt ?? readPromptFile("judge_system.md"));
 }

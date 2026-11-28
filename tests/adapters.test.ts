@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createAdapter, createJudgeAdapter } from "@/adapters";
 import { MockAdapter } from "@/adapters/mock";
 import { redact } from "@/adapters/http";
+import { getPath, renderTemplate } from "@/adapters/decision/template";
 import { runGame } from "@/engine/game";
 import { JudgeParseError, ProviderError } from "@/engine/ports";
 import { GameLogSchema } from "@/engine/schemas";
@@ -216,27 +217,146 @@ describe("HTTP error mapping (fetch adapters)", () => {
   });
 });
 
-describe("12. typesafe cannot be a player", () => {
-  it("createAdapter rejects typesafe", () => {
-    expect(() => createAdapter(profile({ provider: "typesafe" }))).toThrow(/judge-only/);
-  });
+describe("12. decision models cannot be players", () => {
+  for (const provider of ["typesafe", "google_decision", "openai_decision", "decision_custom"] as const) {
+    it(`createAdapter rejects ${provider}`, () => {
+      expect(() => createAdapter(profile({ provider }))).toThrow(/judge-only/);
+    });
+  }
 });
 
-const JEV_TEXT = readFileSync("prompts/judge_jev.json", "utf8");
+const JEV_TEXT = readFileSync("prompts/judge_decision.json", "utf8");
 const JEV_Q = JSON.parse(JEV_TEXT);
 const jevProfile = (over: Partial<ResolvedModelProfile> = {}) =>
-  profile({ provider: "typesafe", model: "jev-latest", baseUrl: null, apiKey: "ts-key-abcdefghijklmnop", ...over });
+  profile({ provider: "typesafe", model: "jev-latest", baseUrl: "https://api.typesafe.ai", apiKey: "ts-key-abcdefghijklmnop", ...over });
 const JEV_OK = {
   model: "jev-1.13.0",
   answers: { verdict: { type: "choice", choice: "yes", confidence: 0.97, probabilities: { yes: 0.97, no: 0.03 } } },
   usage: { input_tokens: 180, output_tokens: 5 },
 };
+const GEMINI_OK = {
+  answers: { verdict: { type: "choice", choice: "yes", confidence: 0.9, probabilities: { yes: 0.9, no: 0.1 } } },
+  usage: { total_input_tokens: 200, total_output_tokens: 0 },
+};
+const OPENAI_OK = {
+  answers: [
+    { type: "choice", name: "verdict", choice: "yes", confidence: 0.8, probabilities: [{ value: "yes", probability: 0.8 }, { value: "no", probability: 0.2 }] },
+  ],
+  usage: { input_tokens: 150 },
+};
+const STATE = "Official category: ___FLY\nProposed connection: Words before fly";
+
+describe("decision-model presets: request and response mapping", () => {
+  it("Gemini Decision: x-goog-api-key, `input`, questions map", async () => {
+    const f = fakeFetch(() => json(GEMINI_OK));
+    const judge = createJudgeAdapter(
+      profile({ provider: "google_decision", model: "gemini-decision-1", baseUrl: "https://generativelanguage.googleapis.com/v1beta", apiKey: "gm-key-abcdefghijklmnop" }),
+      { fetchImpl: f.impl },
+    );
+    const r = await judge.judge({ officialCategory: "___FLY", proposedConnection: "Words before fly" });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://generativelanguage.googleapis.com/v1beta/decisions");
+    expect(c.headers.get("x-goog-api-key")).toBe("gm-key-abcdefghijklmnop");
+    expect(c.headers.get("authorization")).toBeNull();
+    expect(c.body).toEqual({
+      model: "gemini-decision-1",
+      input: STATE,
+      questions: { verdict: { type: "choice", instructions: JEV_Q.instructions, criteria: JEV_Q.criteria } },
+    });
+    expect(r).toMatchObject({ verdict: "yes", confidence: 0.9, probabilities: { yes: 0.9, no: 0.1 }, modelVersion: null, usage: { inputTokens: 200, outputTokens: 0 } });
+  });
+
+  it("OpenAI Decisions: Bearer, questions array with name/choices, answers array", async () => {
+    const f = fakeFetch(() => json(OPENAI_OK));
+    const judge = createJudgeAdapter(
+      profile({ provider: "openai_decision", model: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", apiKey: "sk-testkey-abcdefghijklmnop" }),
+      { fetchImpl: f.impl },
+    );
+    const r = await judge.judge({ officialCategory: "___FLY", proposedConnection: "Words before fly" });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://api.openai.com/v1/decisions");
+    expect(c.headers.get("authorization")).toBe("Bearer sk-testkey-abcdefghijklmnop");
+    expect(c.body).toEqual({
+      model: "gpt-6-luna",
+      input: STATE,
+      questions: [
+        {
+          type: "choice",
+          name: "verdict",
+          instructions: JEV_Q.instructions,
+          choices: Object.entries(JEV_Q.criteria).map(([value, description]) => ({ value, description })),
+        },
+      ],
+    });
+    expect(r).toMatchObject({ verdict: "yes", confidence: 0.8, probabilities: { yes: 0.8, no: 0.2 }, usage: { inputTokens: 150 } });
+  });
+
+  it("OpenAI refusal answer throws JudgeParseError", async () => {
+    const f = fakeFetch(() => json({ answers: [{ type: "refusal", name: "verdict" }] }));
+    const err = await createJudgeAdapter(profile({ provider: "openai_decision", model: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", apiKey: "sk-testkey-abcdefghijklmnop" }), { fetchImpl: f.impl })
+      .judge({ officialCategory: "a", proposedConnection: "b" })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(JudgeParseError);
+    expect(err.message).toMatch(/refused/);
+  });
+
+  it("Gemini safety block (HTTP 400) maps to ProviderError bad_request", async () => {
+    const f = fakeFetch(() => json({ error: { code: "safety", message: "blocked" } }, 400));
+    const err = await createJudgeAdapter(profile({ provider: "google_decision", model: "gemini-decision-1", baseUrl: "https://generativelanguage.googleapis.com/v1beta", apiKey: "gm-key-abcdefghijklmnop" }), { fetchImpl: f.impl })
+      .judge({ officialCategory: "a", proposedConnection: "b" })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err.kind).toBe("bad_request");
+  });
+
+  it("decision_custom uses extraParams.decisionSpec and keeps it out of the body", async () => {
+    const f = fakeFetch(() => json({ result: { verdict: "No", p: { yes: 0.2, no: 0.8 } } }));
+    const judge = createJudgeAdapter(
+      profile({
+        provider: "decision_custom",
+        model: "m1",
+        baseUrl: "https://dec.example/",
+        apiKey: "cu-key-abcdefghijklmnop",
+        extraParams: {
+          tag: "eval",
+          decisionSpec: {
+            url: "{baseUrl}/judge/{model}",
+            auth: { header: "X-Token" },
+            body: { facts: "$evidence", ask: { id: "$questionId", text: "$instructions", options: "$choices" } },
+            response: { choice: "result.verdict", probabilities: "result.p" },
+          },
+        },
+      }),
+      { fetchImpl: f.impl },
+    );
+    const r = await judge.judge({ officialCategory: "a", proposedConnection: "b" });
+    const c = f.calls[0];
+    expect(c.url).toBe("https://dec.example/judge/m1");
+    expect(c.headers.get("x-token")).toBe("cu-key-abcdefghijklmnop");
+    expect(c.body.tag).toBe("eval");
+    expect(c.body).not.toHaveProperty("decisionSpec");
+    expect((c.body.ask as { id: string }).id).toBe("verdict");
+    expect(r).toMatchObject({ verdict: "no", probabilities: { yes: 0.2, no: 0.8 }, confidence: null });
+  });
+});
+
+describe("decision template helpers", () => {
+  it("renderTemplate substitutes typed values, keys and interpolations", () => {
+    expect(renderTemplate({ $q: { a: "$list", b: "x-{m}" } }, { q: "id", list: [1, 2], m: "M" })).toEqual({ id: { a: [1, 2], b: "x-M" } });
+  });
+  it("getPath supports dots and array selectors", () => {
+    const doc = { answers: [{ name: "a", v: 1 }, { name: "b", v: { z: 2 } }] };
+    expect(getPath(doc, "answers[name=b].v.z")).toBe(2);
+    expect(getPath(doc, "answers[name={q}].v", { q: "a" })).toBe(1);
+    expect(getPath(doc, "answers[name=zzz].v")).toBeUndefined();
+  });
+});
 
 describe("11. Jev (TypeSafe) judge adapter", () => {
   it("posts to /v1/systemone with Bearer auth and the 8.5 body; maps the answer", async () => {
     const f = fakeFetch(() => json(JEV_OK));
     const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl });
-    expect(judge.promptFile).toBe("judge_jev.json");
+    expect(judge.promptFile).toBe("judge_decision.json");
     const r = await judge.judge({ officialCategory: "___FLY", proposedConnection: "Words before fly" });
     const c = f.calls[0];
     expect(c.url).toBe("https://api.typesafe.ai/v1/systemone");
@@ -245,7 +365,7 @@ describe("11. Jev (TypeSafe) judge adapter", () => {
     expect(c.headers.get("content-type")).toBe("application/json");
     const expected = {
       model: "jev-latest",
-      state: "Official category: ___FLY\nProposed connection: Words before fly",
+      state: STATE,
       questions: { verdict: { type: "choice", instructions: JEV_Q.instructions, criteria: JEV_Q.criteria } },
     };
     expect(c.body).toEqual(expected);
@@ -313,7 +433,7 @@ describe("11. Jev (TypeSafe) judge adapter", () => {
     expect(Object.keys(f.calls[0].body).sort()).toEqual(["model", "questions", "state"]);
     const all = JSON.stringify(f.calls.map((c) => c.body));
     for (const leak of ["SECRET", "FIRE", "BUTTER", "remaining_tiles"]) expect(all).not.toContain(leak);
-    expect(log.prompts.judgePromptFile).toBe("judge_jev.json");
+    expect(log.prompts.judgePromptFile).toBe("judge_decision.json");
     expect(log.turns[0].guess?.judge).toMatchObject({ status: "ok", modelVersion: "jev-1.13.0", confidence: 0.97, rationale: null, attempts: 1 });
     expect(log.summary.judgeTokens).toEqual({ input: 720, output: 20 });
     expect(GameLogSchema.safeParse(log).success).toBe(true);
@@ -321,7 +441,7 @@ describe("11. Jev (TypeSafe) judge adapter", () => {
 
   it("connection test sends a one-question request", async () => {
     const f = fakeFetch(() => json({ model: "jev-1", answers: { greeting: { type: "choice", choice: "yes" } } }));
-    const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }) as import("@/adapters/typesafe").TypeSafeJudge;
+    const judge = createJudgeAdapter(jevProfile(), { fetchImpl: f.impl }) as import("@/adapters/decision/judge").DecisionJudge;
     await judge.testConnection();
     expect(f.calls[0].body.state).toBe("Hello there");
     expect(Object.keys(f.calls[0].body.questions as object)).toEqual(["greeting"]);

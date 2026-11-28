@@ -114,6 +114,23 @@ describe("models API", () => {
     expect(r.body).toMatchObject({ model: "jev-latest", baseUrl: "https://api.typesafe.ai", temperature: null });
   });
 
+  it("applies Gemini / OpenAI decision defaults", async () => {
+    const g = await call(models.POST(req("/api/models", "POST", { name: "Gemini Decision", provider: "google_decision", apiKeyEnv: "GEMINI_API_KEY" })));
+    expect(g.body).toMatchObject({ model: "gemini-decision-1", baseUrl: "https://generativelanguage.googleapis.com/v1beta", temperature: null });
+    const o = await call(models.POST(req("/api/models", "POST", { name: "OpenAI Decisions", provider: "openai_decision", apiKeyEnv: "OPENAI_API_KEY" })));
+    expect(o.body).toMatchObject({ model: "gpt-6-luna", baseUrl: "https://api.openai.com/v1" });
+  });
+
+  it("validates the custom decision spec", async () => {
+    const bad = await call(models.POST(req("/api/models", "POST", { name: "Custom bad", provider: "decision_custom", apiKeyEnv: "X_KEY" })));
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.message).toMatch(/decisionSpec/);
+    const spec = { url: "https://x.example/decide", auth: { header: "X-Key" }, body: { q: "$instructions" }, response: { choice: "verdict" } };
+    const ok = await call(models.POST(req("/api/models", "POST", { name: "Custom ok", provider: "decision_custom", apiKeyEnv: "X_KEY", extraParams: { decisionSpec: spec } })));
+    expect(ok.status).toBe(201);
+    expect(ok.body.extraParams.decisionSpec).toEqual(spec);
+  });
+
   it("tests a mock profile, and reports a missing env key", async () => {
     const t = await call(modelTest.POST(req("", "POST"), ctx(await profileId("Mock judge"))));
     expect(t.body).toMatchObject({ ok: true });
