@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { colorClass } from "@/components/ui";
 
@@ -106,7 +107,12 @@ export function PuzzleEditor({
         <>
           {multi && (
             <p className="text-sm text-gray-600">
-              One puzzle or an array of puzzles. Levels 0–3 map to yellow, green, blue, purple.
+              One puzzle or an array of puzzles. Levels 0–3 map to yellow, green, blue, purple.{" "}
+              Have a text description of a puzzle instead?{" "}
+              <Link className="text-blue-700 hover:underline" href="/puzzles/import-prompt" target="_blank">
+                Get a prompt that has a chatbot build the JSON
+              </Link>
+              .
             </p>
           )}
           <textarea
